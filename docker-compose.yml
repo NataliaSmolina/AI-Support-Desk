@@ -1,8 +1,9 @@
 # Общий файл проекта. Каждый сервис описан в своей папке (infra/*, services/*)
 # и подключается сюда одной строкой.
-# Запуск всего: docker compose up -d. Только нужного: docker compose up -d tei
+# Ollama запускается на хосте. Docker Compose поднимает остальные сервисы.
 include:
   - infra/tei/compose.yml
-  - infra/llm/compose.yml
   - infra/postgres/compose.yml
   - services/kb-index/compose.yml
+  - services/bot/compose.yml
+  - services/worker/compose.yml
