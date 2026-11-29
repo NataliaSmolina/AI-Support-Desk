@@ -1,5 +1,5 @@
 import pytest
-from kb_index.chunker import MarkdownHeaderChunker
+from kb_index.chunking import MarkdownHeaderChunker
 from kb_index.models import Document
 
 

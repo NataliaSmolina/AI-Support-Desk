@@ -102,7 +102,7 @@ def _write_kb(directory: Path) -> tuple[Path, Path]:
 
 @pytest.fixture
 async def pipeline_env(tmp_kb_dir: Path, _ensure_containers) -> _PipelineEnv:
-    from kb_index.chunker import MarkdownHeaderChunker
+    from kb_index.chunking import MarkdownHeaderChunker
     from kb_index.config import Settings
     from kb_index.database import DBLoader
     from kb_index.embedder import TeiEmbedderAdapter

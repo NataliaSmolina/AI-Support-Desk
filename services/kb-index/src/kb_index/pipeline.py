@@ -2,7 +2,7 @@ import hashlib
 import json
 import logging
 
-from .chunker import Chunker
+from .chunking import Chunker
 from .database import DBLoader
 from .embedder import Embedder
 from .loader import Loader

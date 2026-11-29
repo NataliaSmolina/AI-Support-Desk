@@ -6,7 +6,7 @@ import asyncpg
 from ai_clients.config import AISettings
 from ai_clients.tei import TeiEmbedder
 
-from .chunker import MarkdownHeaderChunker
+from .chunking import MarkdownHeaderChunker
 from .config import Settings
 from .database import DBLoader
 from .embedder import TeiEmbedderAdapter
