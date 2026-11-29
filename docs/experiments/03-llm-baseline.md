@@ -6,7 +6,7 @@
 
 ## Системы и наборы данных
 
-- LLM-сервер: по умолчанию Ollama из `infra/llm/compose.yml`.
+- LLM-сервер: локальная Ollama на компьютере.
 - Клиенты: `LlmClassifier`, `LlmAnswerGenerator` из общей библиотеки `ai-clients`.
 - Классификация: 10 фиксированных вопросов из `evals/data/classify_questions.json`.
 - Генерация: 3 сценария из `evals/data/generation_cases.json`.
@@ -34,11 +34,8 @@
 
 ## Запуск на Ollama
 
-Запустить Ollama и модель, если они ещё не запущены:
-
-```bash
-docker compose up -d llm llm-pull
-```
+Запустить [локальную Ollama](../setup.md#запустить-и-проверить-бота-в-telegram)
+и загрузить модель командой `ollama pull qwen3:8b`.
 
 Затем из корня репозитория выполнить:
 

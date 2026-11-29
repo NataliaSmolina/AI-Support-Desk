@@ -4,24 +4,16 @@
 
 ## Запуск
 
-Получите токен у [@BotFather](https://t.me/BotFather). Укажите в корневом `.env` токен и адрес PostgreSQL с примененными миграциями. Worker должен подключаться к той же базе.
+Чтобы запустить бота вместе с базой, воркером и моделями, следуйте
+[инструкции запуска проекта](../setup.md#запустить-и-проверить-бота-в-telegram).
 
-```dotenv
-BOT_TOKEN=...
-DATABASE_URL=postgresql://USER:PASSWORD@HOST:PORT/DB_NAME
-```
-
-Из корня проекта запустите бота через `uv` или Docker Compose.
+Для локальной отладки укажите `BOT_TOKEN` и `DATABASE_URL` в корневом `.env`.
+Запустите бота из корня проекта. PostgreSQL должен быть доступен с компьютера,
+с уже применёнными миграциями.
 
 ```bash
 uv run python -m support_bot.main
 ```
-
-```bash
-docker compose --env-file .env -f services/bot/compose.yml up -d --build bot
-```
-
-Инструкция по запуску базы и сервисов модели есть в [инструкции проекта](../setup.md).
 
 ## Команды Telegram
 

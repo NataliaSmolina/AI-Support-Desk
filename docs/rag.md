@@ -7,31 +7,21 @@
 
 ## Самостоятельная проверка на настоящих сервисах
 
-Нужны Docker Desktop, зависимости проекта и существующие настройки TEI/Ollama.
+Нужны Docker, зависимости проекта и [локальная Ollama](setup.md#запустить-и-проверить-бота-в-telegram).
 Запускайте команды из корня проекта.
 
 ```bash
 uv sync --locked
-docker compose up -d tei llm llm-pull
-docker compose logs -f llm-pull
+docker compose up -d tei
+docker compose logs -f tei
 ```
 
-Дождитесь `success`, затем выйдите из логов через Ctrl+C. В логах TEI дождитесь
-готовности модели BAAI/bge-m3 (`docker compose logs -f tei`).
+Дождитесь готовности модели BAAI/bge-m3, затем выйдите из логов через Ctrl+C.
 
-Если на Mac/CPU TEI долго остаётся на `Warming up model` и занимает почти всю
-память Docker, для коротких примеров можно использовать отдельную конфигурацию:
-
-```bash
-docker compose -p ai-support-desk -f infra/tei/compose.yml -f evals/tei.rag.yml up -d tei
-```
-
-Она пересоздаёт только TEI с той же BGE-M3 и тем же томом модели, но ограничивает
-батч 1024 токенами и двумя запросами. Это настройка проверки с короткими текстами,
-не настройка для произвольных длинных статей: при включённом auto-truncate
-TEI может обрезать более длинный вход. Параметры батча описаны в
+Основная конфигурация TEI ограничивает пакет 1024 токенами и двумя запросами,
+чтобы уменьшить пиковое потребление памяти на Mac. При включённом auto-truncate
+TEI может обрезать более длинный вход. Параметры пакета описаны в
 [документации TEI](https://huggingface.co/docs/text-embeddings-inference/cli_arguments).
-Возврат к исходному запуску: `docker compose up -d tei`.
 
 Создайте **отдельную тестовую БД**:
 

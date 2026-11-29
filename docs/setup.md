@@ -1,37 +1,101 @@
 # Запуск проекта с нуля
 
-Нужны **Docker** и **uv**. Все сервисы запускаются в контейнерах с закреплёнными версиями.
+## Запустить и проверить бота в Telegram
+
+Ollama работает на компьютере каждого участника. Compose запускает бота,
+воркер, PostgreSQL и TEI.
+
+1. Установите и запустите [Ollama для своей ОС](https://ollama.com/download) и Docker.
+   На Docker Desktop воркер обращается к Ollama через `host.docker.internal`.
+   Для Docker Engine на Linux воспользуйтесь [настройкой подключения](#docker-engine-на-linux).
+   На Mac с 16 ГБ памяти можно начать с лимита Docker Desktop в 8 ГБ.
+2. Если корневого `.env` ещё нет, скопируйте в него `.env.example`.
+   Получите токен через `/newbot` у [@BotFather](https://t.me/BotFather) и впишите его
+   в `BOT_TOKEN`. Для новой базы задайте свой `POSTGRES_PASSWORD`.
+   Compose передаёт боту и воркеру адрес и учётные данные PostgreSQL автоматически.
+3. Один раз скачайте модель на компьютере, если ещё не сделали это при настройке
+   Linux. Если поменяли `LLM_MODEL` в `.env`, подставьте это имя.
+
+   ```bash
+   ollama pull qwen3:8b
+   ```
+
+4. Из корня проекта запустите контейнеры.
+
+   ```bash
+   docker compose up -d --build
+   ```
+
+   При первом запуске TEI скачивает свою модель. Compose применяет миграции
+   и индексирует базу знаний перед стартом воркера. Команда `docker compose ps -a`
+   показывает состояние контейнеров. Для `migrate` и `kb-index` состояние
+   `Exited (0)` означает успешное завершение.
+5. Откройте в Telegram личный чат с ботом, созданным через BotFather.
+   Отправьте `/start`, затем спросите «Как узнать статус доставки заказа?».
+   Бот должен прислать номер обращения, а воркер возьмёт тикет в обработку.
+   Чтобы проследить обработку, выполните `docker compose logs -f bot worker`.
+
+Для проверки передачи обращения оператору настройте группу по
+[инструкции к боту](ilia/README.md#команды-telegram).
+
+## Docker Engine на Linux
+
+Узнайте IP хоста на стандартном мосту Docker.
+
+```bash
+docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'
+```
+
+Укажите этот IP в `OLLAMA_HOST` перед запуском Ollama. Например, для
+`172.17.0.1` настройки службы из `sudo systemctl edit ollama` будут такими.
+
+```ini
+[Service]
+Environment="OLLAMA_HOST=172.17.0.1:11434"
+```
+
+Перезапустите службу и скачайте модель через тот же адрес.
+
+```bash
+sudo systemctl restart ollama
+OLLAMA_HOST=172.17.0.1:11434 ollama pull qwen3:8b
+```
+
+Укажите адрес Ollama в корневом `.env` и запустите проект по инструкции выше.
+
+```dotenv
+WORKER_LLM_BASE_URL=http://172.17.0.1:11434/v1
+LLM_BASE_URL=http://172.17.0.1:11434/v1
+```
+
+## Остановить
+
+```bash
+docker compose down
+```
+
+База и модель TEI сохраняются в томах Docker. Ollama хранит свою модель на компьютере
+и продолжает работать до остановки приложения или службы.
 
 ## Занятые порты на компьютере
 
 | Сервис | Файл | Порт |
 |---|---|---|
 | TEI (bge-m3) | `infra/tei/compose.yml` | 8081 |
-| LLM (Ollama + qwen3:8b) | `infra/llm/compose.yml` | 11500 |
+| Ollama | Локальное приложение или служба | 11434 |
+| PostgreSQL | `infra/postgres/compose.yml` | 5433 по умолчанию |
 
-## 1. Docker
-
-Docker Desktop: https://www.docker.com/products/docker-desktop
-
-Docker Desktop → Settings → Resources → Memory: не меньше 12 ГБ, модели вместе занимают около 8 ГБ.
-
-## 2. uv
+## Разработка и локальные тесты
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh
-```
-
-## 3. Настройки и тесты
-
-```bash
-cp .env.example .env
 uv sync
 uv run pytest
 ```
 
-## 4. Запуск сервисов
+## Токенизация и лимиты моделей
 
-Перед первым использованием TEI/LLM можно заранее скачать **только токенизаторы**:
+Для локальных скриптов можно заранее скачать токенизаторы.
 
 ```bash
 uv run python -m ai_clients.tokenization --download
@@ -73,71 +137,45 @@ ID и текст; неподходящий по размеру кандидат 
 uv run pytest libs/ai-clients/tests/test_input_limits.py -q
 ```
 
-Всё сразу:
+## Запуск моделей отдельно
+
+Для экспериментов запустите Ollama на компьютере и отдельно поднимите TEI.
 
 ```bash
-docker compose up -d
-```
-
-Или по одному: `docker compose up -d tei`, `docker compose up -d llm llm-pull`.
-
-Готовность:
-
-```bash
+docker compose up -d tei
 docker compose logs -f tei        # ждать строку Ready (первый раз ~2 ГБ)
-docker compose logs -f llm-pull   # ждать строку success (первый раз ~5 ГБ)
 ```
 
 Ctrl+C — выйти из логов.
 
-## 5. Закрепить версию LLM-сервера (один раз, делает один человек)
-
-```bash
-docker compose exec llm ollama --version
-```
-
-Впишите версию в `.env.example` вместо `latest`, например `LLM_IMAGE=ollama/ollama:0.12.3`, и закоммитьте.
-
-## 6. Проверки на настоящих моделях
+## Проверки на настоящих моделях
 
 ```bash
 uv run python evals/check_embed.py      # шаг 2
 uv run python evals/check_classify.py   # шаг 1
 ```
 
-## 7. Telegram-бот
+## Быстрый запуск на Apple Silicon
 
-1. Получить токен у [@BotFather](https://t.me/BotFather) (`/newbot`).
-2. Вписать его в `.env`: `BOT_TOKEN=...`. Файл `.env` в `.gitignore` — в git токен не попадёт.
-3. Запустить:
+На Mac можно запустить Ollama и контейнеры одной командой из корня.
 
 ```bash
-uv run python -m support_bot.main
+./start-mac-gpu.sh
 ```
 
-Остановить — Ctrl+C. Бот работает в режиме polling: сам спрашивает у Telegram новые сообщения, публичный адрес не нужен.
+Нужны запущенный Docker Desktop и Ollama для macOS с загруженной моделью из `LLM_MODEL`.
+Скрипт использует кешированную Ollama из `infra/llm/.native-runtime`, если она есть,
+или `ollama` из `PATH`. Он запускает Ollama в фоне и поднимает бота, воркер,
+PostgreSQL и TEI в Docker. Воркер обращается к Ollama через `host.docker.internal:11434`.
 
-
-## Остановить
-
-```bash
-docker compose down
-```
-
-Скачанные модели остаются в томах Docker.
-
-## Про скорость на Mac
-
-Docker на Mac не использует графику чипа M1–M4, поэтому модели в контейнерах считают на процессоре, а TEI ещё и через эмуляцию x86. Это медленнее, результат тот же. Замеры записывайте с пометкой, на какой машине они сделаны.
-
-## Явный выбор LLM и проверка перед запуском (неделя 5)
+## Выбор LLM для локальных проверок
 
 В существующий `.env` добавьте настройки из блока LLM в `.env.example`.
 Не копируйте весь файл поверх своего `.env`: там могут быть токены и настройки БД.
 
 ```dotenv
 LLM_PROVIDER=ollama
-LLM_BASE_URL=http://127.0.0.1:11500/v1
+LLM_BASE_URL=http://127.0.0.1:11434/v1
 LLM_MODEL=qwen3:8b
 LLM_HEALTH_TIMEOUT_S=5
 ```
@@ -151,12 +189,7 @@ LLM_HEALTH_TIMEOUT_S=5
 Все команды выполняются из корня проекта. Переменные перед командой действуют
 только для этого запуска и имеют приоритет над `.env`.
 
-1. Запустите Ollama и дождитесь окончания загрузки модели:
-
-   ```bash
-   docker compose up -d llm llm-pull
-   docker compose logs -f llm-pull
-   ```
+1. Запустите локальную Ollama и скачайте модель командой `ollama pull qwen3:8b`.
 
 2. Выполните быструю проверку:
 

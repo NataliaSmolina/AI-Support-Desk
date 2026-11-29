@@ -16,7 +16,7 @@ class AISettings(BaseSettings):
     tei_embed_url: str = "http://127.0.0.1:8081"
     llm_provider: Literal["ollama", "openai"] = "ollama"
     llm_health_timeout_s: float = Field(default=5.0, gt=0)
-    llm_base_url: str = "http://127.0.0.1:11500/v1"
+    llm_base_url: str = "http://127.0.0.1:11434/v1"
     llm_model: str = "qwen3:8b"
     request_timeout_s: float = 180.0
 

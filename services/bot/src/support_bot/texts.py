@@ -5,9 +5,7 @@ from zoneinfo import ZoneInfo
 
 from aiogram.utils.formatting import Bold, Italic, Text
 
-START = (
-    "AI-Support-Desk"
-)
+START = "Здравствуйте! Какой у вас вопрос?"
 
 HELP = (
     "Как пользоваться ботом:\n"
