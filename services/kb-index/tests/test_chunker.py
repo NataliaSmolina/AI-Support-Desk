@@ -168,7 +168,7 @@ def test_large_section_is_split_by_paragraphs():
         "Second short sentence.",
     ]
     assert all(chunk.headers == ("Policy",) for chunk in chunks)
-    assert all(counter.count(chunk.embedding_text) <= 6 for chunk in chunks)
+    assert all(counter.count(chunker.embedding_text(chunk)) <= 6 for chunk in chunks)
 
 
 def test_large_paragraph_is_split_by_sentences():
@@ -182,7 +182,7 @@ def test_large_paragraph_is_split_by_sentences():
         "First sentence. Second sentence.",
         "Third sentence.",
     ]
-    assert all(counter.count(chunk.embedding_text) <= 5 for chunk in chunks)
+    assert all(counter.count(chunker.embedding_text(chunk)) <= 5 for chunk in chunks)
 
 
 def test_long_sentence_is_split_by_tokens_and_text_is_preserved():
@@ -193,7 +193,7 @@ def test_long_sentence_is_split_by_tokens_and_text_is_preserved():
     chunks = chunker.chunk(make_doc(content))
 
     assert len(chunks) > 1
-    assert all(counter.count(chunk.embedding_text) <= 4 for chunk in chunks)
+    assert all(counter.count(chunker.embedding_text(chunk)) <= 4 for chunk in chunks)
     assert " ".join(chunk.text for chunk in chunks).split() == [
         "one",
         "two",
@@ -214,7 +214,7 @@ def test_headers_are_included_in_embedding_text_after_split():
 
     assert all(chunk.headers == ("Root", "Section") for chunk in chunks)
     assert all(
-        chunk.embedding_text.startswith("Root → Section\n\n")
+        chunker.embedding_text(chunk).startswith("Root → Section\n\n")
         for chunk in chunks
     )
 
@@ -255,7 +255,7 @@ def test_long_table_is_split_by_rows_with_repeated_header():
     assert all(chunk.text.startswith("| a | b |\n|---|") for chunk in chunks)
     assert "| 1 | 1 |" in chunks[0].text
     assert "| 2 | 2 |" in chunks[1].text
-    assert all(counter.count(chunk.embedding_text) <= 12 for chunk in chunks)
+    assert all(counter.count(chunker.embedding_text(chunk)) <= 12 for chunk in chunks)
 
 
 def test_long_code_block_is_split_with_fences_preserved():
@@ -280,4 +280,4 @@ def test_long_code_block_is_split_with_fences_preserved():
     assert "print(1)" in chunks[0].text
     assert "print(2)" in chunks[1].text
     assert "print(3)" in chunks[2].text
-    assert all(counter.count(chunk.embedding_text) <= 4 for chunk in chunks)
+    assert all(counter.count(chunker.embedding_text(chunk)) <= 4 for chunk in chunks)

@@ -102,6 +102,14 @@ class Pipeline:
                 continue
 
             chunks = self.chunker.chunk(doc)
+            visibility_changed = (
+                state is not None and state.visibility != doc.visibility
+            )
+            if visibility_changed:
+                logger.info(
+                    f"Visibility changed for {doc.source_file}: "
+                    f"{state.visibility} -> {doc.visibility}."
+                )
             chunks, duplicates = dedupe_chunks(chunks)
             total_duplicates += duplicates
             if duplicates:
@@ -153,6 +161,7 @@ class Pipeline:
                 valid_hashes=valid_hashes,
                 chunks_to_upsert=chunks_to_process,
                 embeddings=embeddings,
+                update_visibility=visibility_changed,
             )
             total_new += result.upserted
 

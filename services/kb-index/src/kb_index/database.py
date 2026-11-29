@@ -66,6 +66,7 @@ class DBLoader:
         valid_hashes: Sequence[str],
         chunks_to_upsert: Sequence[Chunk],
         embeddings: Sequence[Sequence[float]],
+        update_visibility: bool = False,
     ) -> SyncResult:
         """Атомарно обновляет состояние документа, чанки и удаляет orphan'ы."""
         self._validate(
@@ -122,11 +123,12 @@ class DBLoader:
             if records:
                 await conn.executemany(upsert_query, records)
 
-            await conn.execute(
-                "UPDATE public.kb_chunks SET visibility = $2 WHERE source_file = $1",
-                source_file,
-                visibility,
-            )
+            if update_visibility:
+                await conn.execute(
+                    "UPDATE public.kb_chunks SET visibility = $2 WHERE source_file = $1",
+                    source_file,
+                    visibility,
+                )
 
             if valid_hashes:
                 result = await conn.execute(

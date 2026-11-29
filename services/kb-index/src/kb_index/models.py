@@ -40,10 +40,3 @@ class Chunk:
         must not force re-embedding.
         """
         return _stable_hash(self.source_file, self.text, *self.headers)
-
-    @property
-    def embedding_text(self) -> str:
-        """Текст для эмбеддинга: иерархия заголовков + тело чанка."""
-        if not self.headers:
-            return self.text
-        return " → ".join(self.headers) + "\n\n" + self.text

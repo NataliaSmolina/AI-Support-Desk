@@ -15,12 +15,10 @@ class TokenBudget:
             0,
             self.config.max_tokens - max(1, self.config.max_tokens // 4),
         )
-        candidates = [headers, headers[-2:], headers[-1:], ()]
+        candidates = [headers, headers[-2:], headers[-1:]]
 
         for candidate in candidates:
             prefix = " → ".join(candidate)
-            if not prefix:
-                continue
             if self.tokenizer.count(prefix) <= header_budget:
                 return prefix
 
@@ -28,12 +26,19 @@ class TokenBudget:
 
     def _truncate_prefix(self, prefix: str, budget: int) -> str:
         words = prefix.split()
-        while words:
-            candidate = " ".join(words)
+        if not words:
+            return ""
+
+        low, high = 0, len(words)
+        while low < high:
+            middle = (low + high + 1) // 2
+            candidate = " ".join(words[-middle:])
             if self.tokenizer.count(candidate) <= budget:
-                return candidate
-            words.pop(0)
-        return ""
+                low = middle
+            else:
+                high = middle - 1
+
+        return " ".join(words[-low:]) if low else ""
 
     def embedding_text(self, headers: tuple[str, ...], text: str) -> str:
         prefix = self._header_prefix(headers)

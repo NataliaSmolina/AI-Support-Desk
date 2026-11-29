@@ -227,6 +227,45 @@ async def test_pipeline_deduplicates_chunks(pipeline_env: _PipelineEnv):
 
 
 @pytest.mark.asyncio
+async def test_visibility_change_does_not_reembed(pipeline_env: _PipelineEnv):
+    env = pipeline_env
+    await env.pipeline.run()
+
+    (env.refunds.parent / ".visibility").write_text("public", encoding="utf-8")
+
+    from kb_index.loader import LocalDirectoryLoader
+    from kb_index.pipeline import Pipeline
+
+    changed_loader = _CountingLoader(
+        LocalDirectoryLoader(str(env.refunds.parent))
+    )
+    changed = Pipeline(
+        loader=changed_loader,
+        chunker=env.pipeline.chunker,
+        embedder=env.counter,
+        db_loader=env.pipeline.db_loader,
+        embed_batch_size=env.pipeline.embed_batch_size,
+        index_fingerprint="test-fingerprint",
+    )
+    env.reset_counters()
+    await changed.run()
+
+    assert env.counter.calls == 0
+    assert env.counter.texts == 0
+
+    async with env.pool.acquire() as conn:
+        visibilities = await conn.fetch(
+            "SELECT DISTINCT visibility FROM public.kb_chunks ORDER BY visibility"
+        )
+        document_visibilities = await conn.fetch(
+            "SELECT DISTINCT visibility FROM public.kb_documents"
+        )
+
+    assert [row["visibility"] for row in visibilities] == ["public"]
+    assert [row["visibility"] for row in document_visibilities] == ["public"]
+
+
+@pytest.mark.asyncio
 async def test_pipeline_skips_unchanged_documents(pipeline_env: _PipelineEnv):
     env = pipeline_env
     await env.pipeline.run()
