@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 class DocumentState:
     doc_hash: str
     index_version: str
+    visibility: str
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,7 @@ class DBLoader:
         """Возвращает сохранённое состояние документа или None."""
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT doc_hash, index_version "
+                "SELECT doc_hash, index_version, visibility "
                 "FROM public.kb_documents WHERE source_file = $1",
                 source_file,
             )
@@ -43,6 +44,7 @@ class DBLoader:
         return DocumentState(
             doc_hash=row["doc_hash"],
             index_version=row["index_version"],
+            visibility=row["visibility"],
         )
 
     async def get_existing_hashes(self, source_file: str) -> set[str]:
@@ -60,6 +62,7 @@ class DBLoader:
         source_file: str,
         doc_hash: str,
         index_version: str,
+        visibility: str,
         valid_hashes: Sequence[str],
         chunks_to_upsert: Sequence[Chunk],
         embeddings: Sequence[Sequence[float]],
@@ -69,6 +72,7 @@ class DBLoader:
             source_file=source_file,
             doc_hash=doc_hash,
             index_version=index_version,
+            visibility=visibility,
             valid_hashes=valid_hashes,
             chunks=chunks_to_upsert,
             embeddings=embeddings,
@@ -81,37 +85,48 @@ class DBLoader:
                 json.dumps(list(chunk.headers), ensure_ascii=False),
                 chunk.text,
                 self._vector_literal(embedding),
+                visibility,
             )
             for chunk, embedding in zip(chunks_to_upsert, embeddings)
         ]
 
         upsert_query = """
-            INSERT INTO public.kb_chunks (source_file, content_hash, headers, text, embedding)
-            VALUES ($1, $2, $3::jsonb, $4, $5::vector)
+            INSERT INTO public.kb_chunks
+                (source_file, content_hash, headers, text, embedding, visibility)
+            VALUES ($1, $2, $3::jsonb, $4, $5::vector, $6)
             ON CONFLICT (source_file, content_hash) DO UPDATE SET
                 headers = EXCLUDED.headers,
                 text = EXCLUDED.text,
-                embedding = EXCLUDED.embedding;
+                embedding = EXCLUDED.embedding,
+                visibility = EXCLUDED.visibility;
         """
 
         async with self.pool.acquire() as conn, conn.transaction():
             await conn.execute(
                 """
                     INSERT INTO public.kb_documents
-                        (source_file, doc_hash, index_version, indexed_at)
-                    VALUES ($1, $2, $3, NOW())
+                        (source_file, doc_hash, index_version, visibility, indexed_at)
+                    VALUES ($1, $2, $3, $4, NOW())
                     ON CONFLICT (source_file) DO UPDATE SET
                         doc_hash = EXCLUDED.doc_hash,
                         index_version = EXCLUDED.index_version,
+                        visibility = EXCLUDED.visibility,
                         indexed_at = NOW();
                     """,
                 source_file,
                 doc_hash,
                 index_version,
+                visibility,
             )
 
             if records:
                 await conn.executemany(upsert_query, records)
+
+            await conn.execute(
+                "UPDATE public.kb_chunks SET visibility = $2 WHERE source_file = $1",
+                source_file,
+                visibility,
+            )
 
             if valid_hashes:
                 result = await conn.execute(
@@ -160,12 +175,15 @@ class DBLoader:
         source_file: str,
         doc_hash: str,
         index_version: str,
+        visibility: str,
         valid_hashes: Sequence[str],
         chunks: Sequence[Chunk],
         embeddings: Sequence[Sequence[float]],
     ) -> None:
         if not source_file or not doc_hash or not index_version:
             raise ValueError("source_file, doc_hash and index_version must be non-empty")
+        if not visibility or not visibility.strip():
+            raise ValueError("visibility must be non-empty")
 
         if len(chunks) != len(embeddings):
             raise ValueError(
@@ -180,6 +198,10 @@ class DBLoader:
             if chunk.source_file != source_file:
                 raise ValueError(
                     f"Chunk source_file {chunk.source_file!r} does not match {source_file!r}"
+                )
+            if chunk.visibility != visibility:
+                raise ValueError(
+                    f"Chunk visibility {chunk.visibility!r} does not match {visibility!r}"
                 )
             if chunk.content_hash not in valid:
                 raise ValueError(

@@ -16,6 +16,7 @@ class Document:
     """Represents a raw markdown document loaded from the file system."""
     source_file: str
     content: str
+    visibility: str = "internal"
 
     @property
     def doc_hash(self) -> str:
@@ -29,13 +30,14 @@ class Chunk:
     text: str
     headers: tuple[str, ...] = ()
     source_file: str = ""
+    visibility: str = "internal"
 
     @property
     def content_hash(self) -> str:
         """
         Hash of the chunk identity: source file, text and header hierarchy.
-        It is derived from the chunk fields, so it cannot get out of sync
-        with them and is safe to use as the UPSERT key.
+        Visibility is intentionally not part of the hash: changing access
+        must not force re-embedding.
         """
         return _stable_hash(self.source_file, self.text, *self.headers)
 

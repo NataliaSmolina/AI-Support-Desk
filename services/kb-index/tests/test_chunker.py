@@ -137,6 +137,20 @@ def test_content_hash_includes_source_file(chunker):
     assert first.content_hash != second.content_hash
 
 
+def test_chunks_inherit_document_visibility(chunker):
+    document = make_doc("# A\ntext")
+    document = Document(
+        source_file=document.source_file,
+        content=document.content,
+        visibility="public",
+    )
+
+    chunks = chunker.chunk(document)
+
+    assert chunks
+    assert all(chunk.visibility == "public" for chunk in chunks)
+
+
 def test_large_section_is_split_by_paragraphs():
     counter = WordCounter()
     chunker = MarkdownHeaderChunker(counter, max_tokens=6)

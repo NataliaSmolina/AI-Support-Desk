@@ -16,6 +16,44 @@ def test_load_reads_markdown_files_recursively(tmp_path):
     assert all(isinstance(doc, Document) for doc in documents)
     assert {doc.content for doc in documents} == {"# A\ntext a", "# B\ntext b"}
     assert {doc.source_file for doc in documents} == {"a.md", "nested/b.md"}
+    assert {doc.visibility for doc in documents} == {"internal"}
+
+
+def test_visibility_is_inherited_and_overridden(tmp_path):
+    (tmp_path / ".visibility").write_text("internal", encoding="utf-8")
+    faq = tmp_path / "faq"
+    faq.mkdir()
+    (faq / ".visibility").write_text("Public", encoding="utf-8")
+    (faq / "a.md").write_text("# A", encoding="utf-8")
+
+    nested = faq / "internal"
+    nested.mkdir()
+    (nested / ".visibility").write_text("Internal", encoding="utf-8")
+    (nested / "b.md").write_text("# B", encoding="utf-8")
+
+    documents = LocalDirectoryLoader(str(tmp_path)).load()
+    visibility = {doc.source_file: doc.visibility for doc in documents}
+
+    assert visibility == {
+        "faq/a.md": "public",
+        "faq/internal/b.md": "internal",
+    }
+
+
+def test_empty_visibility_marker_is_rejected(tmp_path):
+    (tmp_path / ".visibility").write_text("  ", encoding="utf-8")
+    (tmp_path / "a.md").write_text("# A", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Пустой маркер visibility"):
+        LocalDirectoryLoader(str(tmp_path)).load()
+
+
+def test_multiline_visibility_marker_is_rejected(tmp_path):
+    (tmp_path / ".visibility").write_text("public\ninternal", encoding="utf-8")
+    (tmp_path / "a.md").write_text("# A", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="одной строкой"):
+        LocalDirectoryLoader(str(tmp_path)).load()
 
 
 def test_source_file_does_not_depend_on_absolute_or_relative_root(tmp_path, monkeypatch):

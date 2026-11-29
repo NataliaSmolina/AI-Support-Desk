@@ -48,6 +48,7 @@ class MarkdownHeaderChunker:
                         text=piece,
                         headers=section.headers,
                         source_file=doc.source_file,
+                        visibility=doc.visibility,
                     )
                 )
 

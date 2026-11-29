@@ -95,6 +95,7 @@ class Pipeline:
                 state is not None
                 and state.doc_hash == doc.doc_hash
                 and state.index_version == self.index_fingerprint
+                and state.visibility == doc.visibility
             ):
                 total_skipped_docs += 1
                 logger.info(f"Skipped {doc.source_file}: unchanged document.")
@@ -148,6 +149,7 @@ class Pipeline:
                 source_file=doc.source_file,
                 doc_hash=doc.doc_hash,
                 index_version=self.index_fingerprint,
+                visibility=doc.visibility,
                 valid_hashes=valid_hashes,
                 chunks_to_upsert=chunks_to_process,
                 embeddings=embeddings,

@@ -32,3 +32,20 @@ def test_embedding_text_without_headers_is_plain_text():
     chunk = Chunk(text="Текст без заголовка", source_file="kb/plain.md")
 
     assert chunk.embedding_text == "Текст без заголовка"
+
+
+def test_visibility_does_not_change_content_hash():
+    internal = Chunk(
+        text="Текст",
+        headers=("A",),
+        source_file="kb/a.md",
+        visibility="internal",
+    )
+    public = Chunk(
+        text="Текст",
+        headers=("A",),
+        source_file="kb/a.md",
+        visibility="public",
+    )
+
+    assert internal.content_hash == public.content_hash

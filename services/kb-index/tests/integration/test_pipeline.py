@@ -388,6 +388,7 @@ async def test_sync_document_rolls_back_on_write_error(tmp_path, _ensure_contain
                 source_file=source_file,
                 doc_hash="rollback-doc",
                 index_version="test",
+                visibility="internal",
                 valid_hashes=[good.content_hash, bad.content_hash],
                 chunks_to_upsert=[good, bad],
                 embeddings=embeddings,
