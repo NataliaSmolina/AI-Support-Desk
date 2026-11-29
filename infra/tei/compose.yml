@@ -5,7 +5,16 @@ services:
   tei:
     image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.9
     platform: linux/amd64
-    command: ["--model-id", "BAAI/bge-m3", "--port", "80"]
+    command:
+      - --model-id
+      - BAAI/bge-m3
+      - --port
+      - "80"
+      - --max-batch-tokens
+      - "1024"
+      - --max-batch-requests
+      - "2"
+    restart: unless-stopped
     ports:
       - "127.0.0.1:8081:80"     # не стандартный порт на компьютере
     volumes:

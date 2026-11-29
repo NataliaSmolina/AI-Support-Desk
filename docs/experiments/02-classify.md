@@ -6,8 +6,9 @@
 
 ## Как запускали
 
-1. `docker compose up -d llm llm-pull` — сервер модели в контейнере (`infra/llm`, Ollama), порт 11500, модель qwen3:8b.
-2. `uv run python evals/check_classify.py`.
+Исходный прогон выполняли с Ollama в контейнере на порту 11500. Для повторного
+прогона [запустите Ollama локально](../setup.md#запустить-и-проверить-бота-в-telegram),
+загрузите `qwen3:8b` и выполните `uv run python evals/check_classify.py`.
 
 Скрипт прогоняет 10 вопросов из `evals/data/classify_questions.json` и сравнивает ответ модели с ожидаемым.
 

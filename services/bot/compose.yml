@@ -6,8 +6,18 @@ services:
       context: ../.. # Корень проекта
       dockerfile: services/bot/Dockerfile
 
-    env_file:
-      - ../../.env
+    environment:
+      BOT_TOKEN: "${BOT_TOKEN:-}"
+      OPERATOR_CHAT_ID: "${OPERATOR_CHAT_ID:-}"
+      OPERATOR_THREAD_ID: "${OPERATOR_THREAD_ID:-}"
+      OPERATOR_IDS: "${OPERATOR_IDS:-[]}"
+      DATABASE_URL: "host=postgres port=5432"
+      PGUSER: "${POSTGRES_USER:-supportdesk}"
+      PGPASSWORD: "${POSTGRES_PASSWORD:?Укажите POSTGRES_PASSWORD в .env}"
+      PGDATABASE: "${POSTGRES_DB:-supportdesk}"
 
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     init: true # pid 1
     restart: unless-stopped
