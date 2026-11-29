@@ -177,8 +177,8 @@ async def test_pipeline_indexes_all_chunks(pipeline_env: _PipelineEnv):
         )
         assert len(rows) == 3
         assert {row["source_file"] for row in rows} == {
-            str(env.refunds),
-            str(env.shipping),
+            env.refunds.name,
+            env.shipping.name,
         }
 
         for row in rows:
@@ -187,7 +187,7 @@ async def test_pipeline_indexes_all_chunks(pipeline_env: _PipelineEnv):
         assert len(dimensions) == 1, f"Inconsistent embedding dimensions: {dimensions}"
 
         refunds_chunks = [
-            row for row in rows if row["source_file"] == str(env.refunds)
+            row for row in rows if row["source_file"] == env.refunds.name
         ]
         assert len(refunds_chunks) == 2
         headers = {tuple(json.loads(row["headers"])) for row in refunds_chunks}
@@ -197,6 +197,33 @@ async def test_pipeline_indexes_all_chunks(pipeline_env: _PipelineEnv):
             "SELECT COUNT(*) FROM public.kb_documents"
         )
         assert document_count == 2
+
+
+@pytest.mark.asyncio
+async def test_pipeline_deduplicates_chunks(pipeline_env: _PipelineEnv):
+    env = pipeline_env
+    env.refunds.write_text(
+        "# Refunds\n"
+        "Same text.\n"
+        "\n"
+        "# Refunds\n"
+        "Same text.\n",
+        encoding="utf-8",
+    )
+
+    await env.pipeline.run()
+
+    assert env.counter.texts == 2
+
+    async with env.pool.acquire() as conn:
+        refunds_count = await conn.fetchval(
+            "SELECT COUNT(*) FROM public.kb_chunks WHERE source_file = $1",
+            env.refunds.name,
+        )
+        chunk_count = await conn.fetchval("SELECT COUNT(*) FROM public.kb_chunks")
+
+    assert refunds_count == 1
+    assert chunk_count == 2
 
 
 @pytest.mark.asyncio
@@ -276,7 +303,7 @@ async def test_pipeline_embeds_only_changed_chunks(pipeline_env: _PipelineEnv):
     async with env.pool.acquire() as conn:
         rows = await conn.fetch(
             "SELECT text FROM public.kb_chunks WHERE source_file = $1",
-            str(env.refunds),
+            env.refunds.name,
         )
         chunk_count = await conn.fetchval("SELECT COUNT(*) FROM public.kb_chunks")
     texts = {row["text"] for row in rows}
@@ -295,7 +322,7 @@ async def test_pipeline_prunes_deleted_documents(pipeline_env: _PipelineEnv):
     await env.pipeline.run()
 
     assert env.loader.calls == 1
-    assert [doc.source_file for doc in env.loader.documents] == [str(env.refunds)]
+    assert [doc.source_file for doc in env.loader.documents] == [env.refunds.name]
     assert env.counter.calls == 0
     assert env.counter.texts == 0
 
@@ -307,9 +334,9 @@ async def test_pipeline_prunes_deleted_documents(pipeline_env: _PipelineEnv):
         chunk_count = await conn.fetchval("SELECT COUNT(*) FROM public.kb_chunks")
         documents = await conn.fetch("SELECT source_file FROM public.kb_documents")
 
-    assert sources == {str(env.refunds)}
+    assert sources == {env.refunds.name}
     assert chunk_count == 2
-    assert [row["source_file"] for row in documents] == [str(env.refunds)]
+    assert [row["source_file"] for row in documents] == [env.refunds.name]
 
 
 @pytest.mark.asyncio

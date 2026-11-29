@@ -1,4 +1,3 @@
-from ..models import Chunk
 from ..tokenization import TokenCounter
 from .config import ChunkingConfig, ChunkPiece
 
@@ -8,8 +7,42 @@ class TokenBudget:
         self.tokenizer = tokenizer
         self.config = config
 
+    def _header_prefix(self, headers: tuple[str, ...]) -> str:
+        if not headers:
+            return ""
+
+        header_budget = max(
+            0,
+            self.config.max_tokens - max(1, self.config.max_tokens // 4),
+        )
+        candidates = [headers, headers[-2:], headers[-1:], ()]
+
+        for candidate in candidates:
+            prefix = " → ".join(candidate)
+            if not prefix:
+                continue
+            if self.tokenizer.count(prefix) <= header_budget:
+                return prefix
+
+        return self._truncate_prefix(" → ".join(headers[-1:]), header_budget)
+
+    def _truncate_prefix(self, prefix: str, budget: int) -> str:
+        words = prefix.split()
+        while words:
+            candidate = " ".join(words)
+            if self.tokenizer.count(candidate) <= budget:
+                return candidate
+            words.pop(0)
+        return ""
+
+    def embedding_text(self, headers: tuple[str, ...], text: str) -> str:
+        prefix = self._header_prefix(headers)
+        if not prefix:
+            return text
+        return prefix + "\n\n" + text
+
     def fits(self, headers: tuple[str, ...], text: str) -> bool:
-        embedding_text = Chunk(text=text, headers=headers).embedding_text
+        embedding_text = self.embedding_text(headers, text)
         return self.tokenizer.count(embedding_text) <= self.config.max_tokens
 
     def pack(

@@ -22,10 +22,11 @@ class LocalDirectoryLoader:
         return str(self._directory)
 
     def load(self) -> list[Document]:
-        """Читает kb/*.md (Блок 1 схемы)"""
+        """Читает Markdown и сохраняет путь относительно корня KB."""
         documents = []
         for file_path in self._directory.rglob("*.md"):
             with open(file_path, 'r', encoding='utf-8') as f:
                 content = f.read()
-                documents.append(Document(source_file=str(file_path), content=content))
+            source_file = file_path.relative_to(self._directory).as_posix()
+            documents.append(Document(source_file=source_file, content=content))
         return documents

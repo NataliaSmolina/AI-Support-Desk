@@ -15,6 +15,21 @@ def test_load_reads_markdown_files_recursively(tmp_path):
     assert len(documents) == 2
     assert all(isinstance(doc, Document) for doc in documents)
     assert {doc.content for doc in documents} == {"# A\ntext a", "# B\ntext b"}
+    assert {doc.source_file for doc in documents} == {"a.md", "nested/b.md"}
+
+
+def test_source_file_does_not_depend_on_absolute_or_relative_root(tmp_path, monkeypatch):
+    root = tmp_path / "kb"
+    nested = root / "policies"
+    nested.mkdir(parents=True)
+    (nested / "returns.md").write_text("# Returns\ntext", encoding="utf-8")
+
+    absolute = LocalDirectoryLoader(str(root)).load()[0].source_file
+
+    monkeypatch.chdir(tmp_path)
+    relative = LocalDirectoryLoader("kb").load()[0].source_file
+
+    assert absolute == relative == "policies/returns.md"
 
 
 def test_init_raises_for_missing_directory(tmp_path):

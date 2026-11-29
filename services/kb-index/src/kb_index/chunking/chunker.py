@@ -18,6 +18,9 @@ class Chunker(Protocol):
     def chunk(self, doc: Document) -> list[Chunk]:
         """Разбивает документ на смысловые чанки."""
 
+    def embedding_text(self, chunk: Chunk) -> str:
+        """Возвращает текст чанка для эмбеддинга."""
+
 
 class MarkdownHeaderChunker:
     def __init__(self, tokenizer: TokenCounter, max_tokens: int):
@@ -49,6 +52,9 @@ class MarkdownHeaderChunker:
                 )
 
         return chunks
+
+    def embedding_text(self, chunk: Chunk) -> str:
+        return self.budget.embedding_text(chunk.headers, chunk.text)
 
     def _split_section(self, section: Section, text: str) -> list[str]:
         if self.budget.fits(section.headers, text):

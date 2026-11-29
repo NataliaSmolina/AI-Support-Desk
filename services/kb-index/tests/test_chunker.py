@@ -205,6 +205,25 @@ def test_headers_are_included_in_embedding_text_after_split():
     )
 
 
+def test_long_headers_are_compacted_for_embedding():
+    counter = WordCounter()
+    chunker = MarkdownHeaderChunker(counter, max_tokens=8)
+    content = (
+        "# one two three four five six seven eight nine\n"
+        "Body text."
+    )
+
+    chunks = chunker.chunk(make_doc(content))
+
+    assert len(chunks) == 1
+    assert chunks[0].headers == ("one two three four five six seven eight nine",)
+    embedding_text = chunker.embedding_text(chunks[0])
+    assert embedding_text == (
+        "four five six seven eight nine\n\nBody text."
+    )
+    assert counter.count(embedding_text) <= 8
+
+
 def test_long_table_is_split_by_rows_with_repeated_header():
     counter = WordCounter()
     chunker = MarkdownHeaderChunker(counter, max_tokens=12)
