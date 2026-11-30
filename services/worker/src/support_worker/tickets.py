@@ -25,10 +25,23 @@ WITH picked AS (
     RETURNING t.id, t.chat_id, t.attempts
 )
 SELECT c.id, c.chat_id, c.attempts,
-       (SELECT m.text FROM public.messages AS m
-        WHERE m.ticket_id = c.id AND m.author = 'client'
-        ORDER BY m.id DESC LIMIT 1) AS message
+       question.text AS message,
+       COALESCE(history.messages, '[]'::jsonb) AS history
 FROM claimed AS c
+JOIN LATERAL (
+    SELECT m.id, m.text FROM public.messages AS m
+    WHERE m.ticket_id = c.id AND m.author = 'client'
+    ORDER BY m.id DESC LIMIT 1
+) AS question ON TRUE
+LEFT JOIN LATERAL (
+    SELECT jsonb_agg(jsonb_build_object('author', recent.author, 'text', recent.text)
+                     ORDER BY recent.id) AS messages
+    FROM (
+        SELECT m.id, m.author, left(m.text, 400) AS text FROM public.messages AS m
+        WHERE m.ticket_id = c.id AND m.id < question.id
+        ORDER BY m.id DESC LIMIT 8
+    ) AS recent
+) AS history ON TRUE
 """
 
 

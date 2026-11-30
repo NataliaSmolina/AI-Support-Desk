@@ -1,6 +1,8 @@
 import asyncio
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import psycopg
 import pytest
@@ -27,8 +29,10 @@ OK = Classification(category=Category.DELIVERY, priority=Priority.NORMAL,
 class FakeRag:
     def __init__(self, source_file="kb/faq/delivery.md"):
         self.source_file = source_file
+        self.question = None
 
     async def answer_question(self, question: str):
+        self.question = question
         return SimpleNamespace(
             answer="Ваш заказ уже отправлен.",
             source_ids=["delivery_policy.pdf"],
@@ -297,6 +301,14 @@ def remaining_hours(conn, tid, author):
     ).fetchone()[0]
 
 
+def accept_message(conn, update_id, text):
+    result = conn.execute(
+        "SELECT * FROM public.accept_client_message(%s, 1, %s, %s)", (update_id, text, update_id + 100),
+    ).fetchone()
+    conn.commit()
+    return result
+
+
 async def test_auto_reply_waits_for_delivery_and_closes_after_one_hour(conn):
     tid = add_ticket(conn)
     assert await run_once(conn, FakeClassifier()) == "done"
@@ -309,23 +321,48 @@ async def test_auto_reply_waits_for_delivery_and_closes_after_one_hour(conn):
     conn.execute("UPDATE public.tickets SET close_after = NOW() - interval '1 second' WHERE id = %s", (tid,))
     assert close_overdue(conn) == [tid]
     assert state(conn, tid)[0] == "closed"
+    assert accept_message(conn, 1, "Новый вопрос") == (tid + 1, "created")
 
 
 async def test_llm_followup_can_escalate_same_ticket(conn):
-    tid = add_ticket(conn)
-    assert await run_once(conn, FakeClassifier()) == "done"
-    confirm_auto(conn, tid)
-    result = conn.execute("SELECT public.add_ticket_followup(%s, 11, 1, 'Позовите оператора')", (tid,))
-    assert result.fetchone()[0] == "accepted"
-    assert conn.execute(
-        "SELECT public.add_ticket_followup(%s, 11, 1, 'Позовите оператора')", (tid,),
-    ).fetchone()[0] == "duplicate"
+    tid, outcome = accept_message(conn, 1, "Как вернуть заказ?")
+    assert outcome == "created"
+    for update_id in range(1, 5):
+        rag = FakeRag()
+        assert await run_once(conn, FakeClassifier(), rag) == "done"
+        if update_id > 1:
+            assert "Как вернуть заказ?" in rag.question
+            assert "Бот: Ваш заказ уже отправлен." in rag.question
+            assert rag.question.endswith(f"Уточнение {update_id}")
+        confirm_auto(conn, tid)
+        assert remaining_hours(conn, tid, "bot") == 1
+        if update_id < 4:
+            assert accept_message(conn, update_id + 1, f"Уточнение {update_id + 1}") == (tid, "continued")
+
+    assert accept_message(conn, 5, "Позовите оператора") == (tid, "continued")
+    assert accept_message(conn, 5, "Позовите оператора") == (None, "duplicate")
     ticket = claim_ticket(conn, "w1")
     assert (ticket["id"], ticket["message"], ticket["attempts"]) == (tid, "Позовите оператора", 1)
     classifier = FakeClassifier(result=OK.model_copy(update={"wants_human": True}))
     assert await handle_ticket(conn, ticket, "w1", SETTINGS, classifier, FakeRag()) == "done"
     assert state(conn, tid)[0] == "waiting_operator"
-    assert outbox(conn) == [(tid, "send_client_reply", "sent"), (tid, "notify_operator", "pending")]
+    assert outbox(conn) == [(tid, "send_client_reply", "sent")] * 4 + [(tid, "notify_operator", "pending")]
+    assert conn.execute("SELECT count(*) FROM public.tickets").fetchone()[0] == 1
+    assert accept_message(conn, 6, "Ещё вопрос") == (tid, "busy")
+
+
+def test_parallel_client_messages_open_one_ticket(conn):
+    ready = Barrier(2, timeout=20)
+
+    def accept(update_id):
+        with psycopg.connect(TEST_DSN, connect_timeout=10) as other:
+            ready.wait()
+            return accept_message(other, update_id, "Вопрос клиента")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replies = list(pool.map(accept, [1, 2]))
+    assert sorted(replies) == [(1, "continued"), (1, "created")]
+    assert conn.execute("SELECT count(*) FROM public.messages").fetchone()[0] == 2
 
 
 def test_operator_followup_returns_to_assigned_operator(conn):
@@ -334,15 +371,54 @@ def test_operator_followup_returns_to_assigned_operator(conn):
     assert not conn.execute("SELECT public.claim_operator_ticket(%s, 8)", (tid,)).fetchone()[0]
     assert not conn.execute("SELECT public.confirm_operator_reply(%s, 1, 8, 'Ответ')", (tid,)).fetchone()[0]
     assert conn.execute("SELECT public.confirm_operator_reply(%s, 1, 7, 'Ответ')", (tid,)).fetchone()[0]
-    assert remaining_hours(conn, tid, "operator") == 12
+    assert remaining_hours(conn, tid, "operator") == 24
 
-    assert conn.execute("SELECT public.add_ticket_followup(%s, 12, 1, 'Уточнение')", (tid,)).fetchone()[0] == "accepted"
+    assert accept_message(conn, 12, "Уточнение") == (tid, "continued")
     assert state(conn, tid)[0] == "operator_processing"
     assert close_overdue(conn) == []
     assert outbox(conn) == [(tid, "notify_operator", "pending")]
     assert not conn.execute("SELECT public.confirm_operator_reply(%s, 1, 7, 'Ответ')", (tid,)).fetchone()[0]
     assert conn.execute("SELECT public.confirm_operator_reply(%s, 2, 7, 'Новый ответ')", (tid,)).fetchone()[0]
-    assert remaining_hours(conn, tid, "operator") == 12
+    assert remaining_hours(conn, tid, "operator") == 24
     conn.execute("UPDATE public.tickets SET close_after = NOW() - interval '1 second' WHERE id = %s", (tid,))
     assert conn.execute("SELECT public.add_ticket_followup(%s, 13, 1, 'Поздний ответ')", (tid,)).fetchone()[0] == "unavailable"
     assert close_overdue(conn) == [tid]
+
+
+def test_operator_limit_and_manual_close(conn):
+    first, second, third, fourth = [
+        add_ticket(conn, status="waiting_operator", decision="escalate") for _ in range(4)
+    ]
+    assert conn.execute("SELECT public.claim_operator_ticket(%s, 7)", (first,)).fetchone()[0]
+    assert conn.execute(
+        "SELECT public.confirm_operator_reply(%s, 1, 7, 'Ответ')", (first,),
+    ).fetchone()[0]
+    assert conn.execute("SELECT public.claim_operator_ticket(%s, 7)", (second,)).fetchone()[0]
+    assert not conn.execute("SELECT public.claim_operator_ticket(%s, 7)", (third,)).fetchone()[0]
+    assert conn.execute("SELECT public.claim_operator_ticket(%s, 8)", (fourth,)).fetchone()[0]
+
+    conn.execute("INSERT INTO public.bot_outbox (ticket_id, action) VALUES (%s, 'notify_operator')", (first,))
+    assert not conn.execute("SELECT public.close_operator_ticket(%s, 8)", (first,)).fetchone()[0]
+    assert conn.execute("SELECT public.close_operator_ticket(%s, 7)", (first,)).fetchone()[0]
+    assert not conn.execute("SELECT public.close_operator_ticket(%s, 7)", (first,)).fetchone()[0]
+    assert conn.execute(
+        "SELECT status, closed_by, closed_at IS NOT NULL, close_after FROM public.tickets WHERE id = %s",
+        (first,),
+    ).fetchone() == ("closed", 7, True, None)
+    assert outbox(conn) == [(first, "notify_operator", "failed")]
+    assert conn.execute("SELECT public.claim_operator_ticket(%s, 7)", (third,)).fetchone()[0]
+    assert conn.execute("SELECT public.close_operator_ticket(%s, 7)", (second,)).fetchone()[0]
+
+
+def test_parallel_operator_claims_share_last_slot(conn):
+    add_ticket(conn, status="operator_processing", decision="escalate", operator_id=7)
+    first, second = [add_ticket(conn, status="waiting_operator") for _ in range(2)]
+    ready = Barrier(2, timeout=20)
+
+    def claim(tid):
+        with psycopg.connect(TEST_DSN, connect_timeout=10) as other:
+            ready.wait()
+            return other.execute("SELECT public.claim_operator_ticket(%s, 7)", (tid,)).fetchone()[0]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(claim, [first, second])) == [False, True]
