@@ -18,6 +18,8 @@ services:
       - ../../kb:/app/kb:ro
       - tei-models:/tei-models:ro
     depends_on:
+      postgres:
+        condition: service_healthy
       migrate:
         condition: service_completed_successfully
       tei:

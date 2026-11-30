@@ -1,15 +1,31 @@
 import hashlib
 import json
 import logging
+from collections.abc import Sequence
 
-from .chunker import Chunker
+from .chunking import Chunker
 from .database import DBLoader
 from .embedder import Embedder
 from .loader import Loader
+from .models import Chunk
 
 logger = logging.getLogger(__name__)
 
-INDEX_VERSION = "markdown-header-v4"
+INDEX_VERSION = "markdown-header-v5"
+
+
+def dedupe_chunks(chunks: Sequence[Chunk]) -> tuple[list[Chunk], int]:
+    """Убирает повторяющиеся content_hash внутри одного документа."""
+    unique: list[Chunk] = []
+    seen: set[str] = set()
+
+    for chunk in chunks:
+        if chunk.content_hash in seen:
+            continue
+        seen.add(chunk.content_hash)
+        unique.append(chunk)
+
+    return unique, len(chunks) - len(unique)
 
 
 def build_index_fingerprint(
@@ -68,6 +84,7 @@ class Pipeline:
         total_new = 0
         total_skipped = 0
         total_skipped_docs = 0
+        total_duplicates = 0
         active_sources: list[str] = []
 
         for doc in docs:
@@ -78,12 +95,27 @@ class Pipeline:
                 state is not None
                 and state.doc_hash == doc.doc_hash
                 and state.index_version == self.index_fingerprint
+                and state.visibility == doc.visibility
             ):
                 total_skipped_docs += 1
                 logger.info(f"Skipped {doc.source_file}: unchanged document.")
                 continue
 
             chunks = self.chunker.chunk(doc)
+            visibility_changed = (
+                state is not None and state.visibility != doc.visibility
+            )
+            if visibility_changed:
+                logger.info(
+                    f"Visibility changed for {doc.source_file}: "
+                    f"{state.visibility} -> {doc.visibility}."
+                )
+            chunks, duplicates = dedupe_chunks(chunks)
+            total_duplicates += duplicates
+            if duplicates:
+                logger.warning(
+                    f"Deduplicated {duplicates} duplicate chunks in {doc.source_file}."
+                )
             valid_hashes = [c.content_hash for c in chunks]
 
             existing_hashes = await self.db_loader.get_existing_hashes(doc.source_file)
@@ -112,7 +144,9 @@ class Pipeline:
                 for i in range(0, len(chunks_to_process), self.embed_batch_size):
                     batch = chunks_to_process[i:i + self.embed_batch_size]
                     embeddings.extend(
-                        await self.embedder.embed([c.embedding_text for c in batch])
+                        await self.embedder.embed(
+                            [self.chunker.embedding_text(c) for c in batch]
+                        )
                     )
             else:
                 logger.info(
@@ -123,9 +157,11 @@ class Pipeline:
                 source_file=doc.source_file,
                 doc_hash=doc.doc_hash,
                 index_version=self.index_fingerprint,
+                visibility=doc.visibility,
                 valid_hashes=valid_hashes,
                 chunks_to_upsert=chunks_to_process,
                 embeddings=embeddings,
+                update_visibility=visibility_changed,
             )
             total_new += result.upserted
 
@@ -134,5 +170,6 @@ class Pipeline:
             f"Pipeline finished. Upserted: {total_new}, "
             f"Skipped chunks: {total_skipped}, "
             f"Skipped documents: {total_skipped_docs}, "
+            f"Deduplicated chunks: {total_duplicates}, "
             f"Pruned documents: {pruned}"
         )
