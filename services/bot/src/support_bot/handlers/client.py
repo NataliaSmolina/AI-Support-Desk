@@ -63,7 +63,10 @@ async def question(
         await message.answer(texts.SAVE_FAILED)
         return
     try:
-        ticket_id = await db.save_question(pool, event_update.update_id, message.chat.id, text)
+        # update_id защищает от дублей, message_id нужен для ответа на исходное сообщение
+        ticket_id = await db.save_question(
+            pool, event_update.update_id, message.chat.id, text, telegram_message_id=message.message_id,
+        )
     except psycopg.Error:
         logger.exception("Не удалось сохранить вопрос от chat_id=%s", message.chat.id)
         await message.answer(texts.SAVE_FAILED)

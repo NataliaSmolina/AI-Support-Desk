@@ -51,11 +51,12 @@ async def test_question_saves_text_and_only_confirms_receipt(monkeypatch, text):
     message.text = text
     message.caption = None
     message.chat.id = 111
+    message.message_id = 42
     pool = object()
 
     await question(message, pool=pool, event_update=SimpleNamespace(update_id=1))
 
-    save.assert_awaited_once_with(pool, 1, 111, text)
+    save.assert_awaited_once_with(pool, 1, 111, text, telegram_message_id=42)
     message.answer.assert_awaited_once_with(texts.accepted(15))
 
 
@@ -63,13 +64,13 @@ async def test_question_keeps_caption_and_warns_about_attachment(monkeypatch):
     # Подпись сохраняется как вопрос, клиент видит номер и предупреждение о вложении
     save = AsyncMock(return_value=15)
     monkeypatch.setattr(db, "save_question", save)
-    message = AsyncMock(text=None, caption="Где возврат?")
+    message = AsyncMock(text=None, caption="Где возврат?", message_id=42)
     message.chat.id = 111
     pool = object()
 
     await question(message, pool=pool, event_update=SimpleNamespace(update_id=1))
 
-    save.assert_awaited_once_with(pool, 1, 111, "Где возврат?")
+    save.assert_awaited_once_with(pool, 1, 111, "Где возврат?", telegram_message_id=42)
     assert message.answer.await_args_list == [call(texts.accepted(15)), call(texts.ATTACHMENT_IGNORED)]
 
 
