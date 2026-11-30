@@ -1,16 +1,18 @@
 services:
   kb-index:
+    # Переиндексация меняет содержимое БД, поэтому запускается отдельно.
+    profiles: [index]
     build:
       context: ../..
       dockerfile: services/kb-index/Dockerfile
     environment:
       KB_DIR: kb
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: "5432"
+      POSTGRES_HOST: "${POSTGRES_HOST:?Укажите хост удалённой PostgreSQL в .env}"
+      POSTGRES_PORT: "${POSTGRES_PORT:?Укажите порт удалённой PostgreSQL в .env}"
       POSTGRES_USER: "${POSTGRES_USER:-supportdesk}"
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
       POSTGRES_DB: "${POSTGRES_DB:-supportdesk}"
-      TEI_EMBED_URL: http://tei:80
+      TEI_EMBED_URL: http://tei-remote:80
       EMBED_BATCH_SIZE: "${EMBED_BATCH_SIZE:-32}"
       CHUNK_MAX_TOKENS: "${CHUNK_MAX_TOKENS:-512}"
       TOKENIZER_CACHE_DIR: /tei-models
@@ -18,10 +20,6 @@ services:
       - ../../kb:/app/kb:ro
       - tei-models:/tei-models:ro
     depends_on:
-      postgres:
-        condition: service_healthy
-      migrate:
-        condition: service_completed_successfully
-      tei:
+      tei-remote:
         condition: service_healthy
     restart: "no"

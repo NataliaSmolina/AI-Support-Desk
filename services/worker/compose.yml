@@ -7,18 +7,15 @@ services:
     init: true
     restart: unless-stopped
     environment:
-      DATABASE_URL: "postgresql://postgres:5432"
-      PGUSER: "${POSTGRES_USER:-supportdesk}"
-      PGPASSWORD: "${POSTGRES_PASSWORD:?Укажите POSTGRES_PASSWORD в .env}"
-      PGDATABASE: "${POSTGRES_DB:-supportdesk}"
-      TEI_EMBED_URL: http://tei:80
+      DATABASE_URL: "${DATABASE_URL:?Укажите адрес удалённой PostgreSQL в .env}"
+      TEI_EMBED_URL: http://tei-remote:80
       LLM_PROVIDER: ollama
       LLM_BASE_URL: "${WORKER_LLM_BASE_URL:-http://host.docker.internal:11434/v1}"
       LLM_MODEL: "${LLM_MODEL:-qwen3:8b}"
       REQUEST_TIMEOUT_S: "${REQUEST_TIMEOUT_S:-180}"
     depends_on:
-      kb-index:
-        condition: service_completed_successfully
+      tei-remote:
+        condition: service_healthy
     command:
       - /bin/sh
       - -ec
