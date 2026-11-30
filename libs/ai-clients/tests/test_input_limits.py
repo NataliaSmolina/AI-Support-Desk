@@ -5,7 +5,12 @@ import pytest
 from pydantic import ValidationError
 
 from ai_clients.config import ModelInputLimits
-from ai_clients.generator import GENERATION_PROMPT, GenerationError, LlmAnswerGenerator
+from ai_clients.generator import (
+    GENERATION_PROMPT,
+    RAG_MAX_OUTPUT_TOKENS,
+    GenerationError,
+    LlmAnswerGenerator,
+)
 from ai_clients.llm import SYSTEM_PROMPT, LlmClassifier
 from ai_clients.ollama import LLMClient, LLMRequestError
 from ai_clients.tei import EMBEDDING_DIM, EmbeddingServiceError, TeiEmbedder
@@ -106,11 +111,12 @@ async def test_generator_keeps_whole_documents_and_original_ids_at_boundary(coun
         payload = json.loads(request.content)
         seen.append(payload)
         assert payload["messages"] == messages(question, [first])
-        assert payload["options"]["num_predict"] == 350
+        assert payload["options"]["num_predict"] == 1024
         return response([first["id"]])
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         client = LLMClient("http://llm.test", "test", 1, http,
-                           limits=limits(llm_context_tokens=size + 350 + 11, llm_context_reserve_tokens=11))
+                           limits=limits(llm_context_tokens=size + RAG_MAX_OUTPUT_TOKENS + 11,
+                                         llm_context_reserve_tokens=11))
         generator = LlmAnswerGenerator("http://llm.test", "test", 1, llm_client=client)
         result = await generator.generate(question, [first, second])
         assert result.source_ids == [first["id"]]
@@ -125,7 +131,8 @@ async def test_generator_skips_large_document_and_tries_later_candidates(counter
         return response(["small"])
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         client = LLMClient("http://llm.test", "test", 1, http,
-                           limits=limits(llm_context_tokens=size + 350, llm_context_reserve_tokens=0))
+                           limits=limits(llm_context_tokens=size + RAG_MAX_OUTPUT_TOKENS,
+                                         llm_context_reserve_tokens=0))
         result = await LlmAnswerGenerator("http://llm.test", "test", 1, llm_client=client).generate(
             "Вопрос", [{"id": "large", "text": "длинный " * 10_000}, small],
         )
@@ -137,7 +144,8 @@ async def test_generator_rejects_sources_from_excluded_document(counter):
     size = counter.count_messages(messages("Вопрос", [small]))
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response(["excluded"]))) as http:
         client = LLMClient("http://llm.test", "test", 1, http,
-                           limits=limits(llm_context_tokens=size + 350, llm_context_reserve_tokens=0))
+                           limits=limits(llm_context_tokens=size + RAG_MAX_OUTPUT_TOKENS,
+                                         llm_context_reserve_tokens=0))
         generator = LlmAnswerGenerator("http://llm.test", "test", 1, llm_client=client)
         with pytest.raises(GenerationError, match="источник"):
             await generator.generate("Вопрос", [small, {"id": "excluded", "text": "длинный " * 10_000}])
@@ -148,7 +156,8 @@ async def test_generator_question_overflow_and_no_fitting_documents_do_not_call_
     size = counter.count_messages(messages("Вопрос", []))
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: pytest.fail("Must not call LLM"))) as http:
         client = LLMClient("http://llm.test", "test", 1, http,
-                           limits=limits(llm_context_tokens=size + 350, llm_context_reserve_tokens=0))
+                           limits=limits(llm_context_tokens=size + RAG_MAX_OUTPUT_TOKENS,
+                                         llm_context_reserve_tokens=0))
         generator = LlmAnswerGenerator("http://llm.test", "test", 1, llm_client=client)
         with pytest.raises(InputTooLongError, match="ни один документ"):
             await generator.generate("Вопрос", [doc])

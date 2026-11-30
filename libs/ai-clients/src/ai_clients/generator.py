@@ -8,6 +8,7 @@ from .ollama import LLMClient, LLMRequestError
 from .tokenization import InputTooLongError
 
 log = logging.getLogger(__name__)
+RAG_MAX_OUTPUT_TOKENS = 1024
 
 
 class GeneratedAnswer(BaseModel):
@@ -108,14 +109,16 @@ class LlmAnswerGenerator:
         schema = GeneratedAnswer.model_json_schema()
         selected: list[dict[str, str]] = []
         try:
-            usage = await self._client.measure_context(messages_for([]), max_tokens=350, schema=schema)
+            usage = await self._client.measure_context(
+                messages_for([]), max_tokens=RAG_MAX_OUTPUT_TOKENS, schema=schema,
+            )
             usage.ensure_fits()
             smallest_rejected = None
             # Порядок кандидатов задаёт вызывающий поиск. Текст не режется; если
             # большой фрагмент не вошёл, пробуем последующие меньшие фрагменты.
             for doc in documents:
                 candidate = await self._client.measure_context(
-                    messages_for([*selected, doc]), max_tokens=350, schema=schema,
+                    messages_for([*selected, doc]), max_tokens=RAG_MAX_OUTPUT_TOKENS, schema=schema,
                 )
                 if candidate.fits:
                     selected.append(doc)
@@ -133,8 +136,10 @@ class LlmAnswerGenerator:
             if len(selected) != len(documents):
                 log.info("Контекст LLM: передано %s из %s документов, вход %s из %s токенов",
                          len(selected), len(documents), usage.input_tokens, usage.input_limit)
-            content = await self._client.chat(messages_for(selected), schema=schema,
-                                              schema_name="generated_answer", max_tokens=350)
+            content = await self._client.chat(
+                messages_for(selected), schema=schema, schema_name="generated_answer",
+                max_tokens=RAG_MAX_OUTPUT_TOKENS,
+            )
         except LLMRequestError as exc:
             raise GenerationError(str(exc)) from exc
         try:
