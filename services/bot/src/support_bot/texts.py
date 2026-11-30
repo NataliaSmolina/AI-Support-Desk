@@ -30,6 +30,13 @@ ATTACHMENT_IGNORED = "⚠️ Вложение (фото или файл) не о
 # --- Группа операторов ---
 
 BUTTON_REPLY = "Ответить"
+BUTTON_CLOSE = "Закрыть тикет"
+CLOSE_TICKET_UNAVAILABLE = "Закрыть обращение после ответа может только назначенный оператор."
+TICKET_CLOSED = "Обращение закрыто."
+
+
+def closed_notice(ticket_id: int) -> str:
+    return f"Обращение #{ticket_id} закрыто. Если у вас есть новый вопрос, напишите сюда."
 
 
 def card(question: str, ticket_id: int, *, reason: str | None = None) -> str:

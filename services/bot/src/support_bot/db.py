@@ -93,7 +93,7 @@ async def ticket_details(pool: AsyncConnectionPool, ticket_id: int) -> tuple[dic
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 "SELECT id, status, category, priority, sentiment, wants_human, "
-                "decision, decision_reason, answer "
+                "decision, decision_reason, answer, operator_id "
                 "FROM public.tickets WHERE id = %s",
                 (ticket_id,),
             )
@@ -121,3 +121,17 @@ async def confirm_operator_reply(
         )
         (saved,) = await cur.fetchone()
         return saved
+
+
+async def close_operator_ticket(pool: AsyncConnectionPool, ticket_id: int, operator_id: int) -> int | None:
+    """Закрывает тикет после ручного ответа и возвращает чат клиента для уведомления."""
+    async with pool.connection() as conn:
+        # Повторное нажатие и другой оператор не меняют уже закрытое обращение
+        cur = await conn.execute(
+            "UPDATE public.tickets SET status = 'closed', closed_at = clock_timestamp(), "
+            "closed_by = %s, close_after = NULL "
+            "WHERE id = %s AND operator_id = %s AND status = 'waiting_client' RETURNING chat_id",
+            (operator_id, ticket_id, operator_id),
+        )
+        row = await cur.fetchone()
+        return row[0] if row is not None else None

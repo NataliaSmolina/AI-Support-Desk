@@ -109,6 +109,25 @@ async def test_operator_claim_and_confirmation_update_ticket(pool):
     assert await cur.fetchall() == [("client", question), ("operator", reply)]
 
 
+async def test_assigned_operator_can_close_after_reply_once(pool):
+    # Закрыть может только назначенный оператор после ответа, повтор не возвращает чат клиента
+    ticket_id = await db.save_question(pool, UPDATE_ID, 111, "Где мой заказ?")
+    await pool.conn.execute("UPDATE tickets SET status = 'waiting_operator' WHERE id = %s", (ticket_id,))
+    await db.claim_operator_ticket(pool, ticket_id, 123)
+    assert await db.close_operator_ticket(pool, ticket_id, 123) is None
+    assert await db.confirm_operator_reply(pool, ticket_id, 1, 123, "Заказ в пути.")
+
+    assert await db.close_operator_ticket(pool, ticket_id, 456) is None
+    assert await db.close_operator_ticket(pool, ticket_id, 123) == 111
+    assert await db.close_operator_ticket(pool, ticket_id, 123) is None
+
+    cur = await pool.conn.execute(
+        "SELECT status, closed_by, closed_at IS NOT NULL, close_after IS NULL FROM tickets WHERE id = %s",
+        (ticket_id,),
+    )
+    assert await cur.fetchone() == ("closed", 123, True, True)
+
+
 async def test_ticket_details_returns_recent_messages(pool):
     # Получаем данные тикета и пять последних сообщений по порядку, каждое до 300 символов
     ticket_id = await db.save_question(pool, UPDATE_ID, 111, "Первый вопрос")
