@@ -15,7 +15,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from support_bot import db, texts
 from support_bot.config import BotSettings
-from support_bot.keyboards import REPLY_CALLBACK_PREFIX, REPLY_START_PREFIX
+from support_bot.keyboards import REPLY_CALLBACK_PREFIX, REPLY_START_PREFIX, close_keyboard
 
 router = Router()
 router.message.filter(F.chat.type == "private")
@@ -223,6 +223,7 @@ async def send_reply(
             chat_id=card.chat_id,
             message_id=card.message_id,
             text=f"{card.text}\n\n{status}",
+            reply_markup=close_keyboard(ticket_id) if saved else None,
         )
     except TelegramAPIError:
         logger.exception("Не удалось обновить карточку обращения %s", ticket_id)

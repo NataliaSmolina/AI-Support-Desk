@@ -16,7 +16,9 @@ async def open_pool(database_url: str) -> AsyncConnectionPool:
     return pool
 
 
-async def save_question(pool: AsyncConnectionPool, update_id: int, chat_id: int, text: str) -> int | None:
+async def save_question(
+    pool: AsyncConnectionPool, update_id: int, chat_id: int, text: str, *, telegram_message_id: int | None = None,
+) -> int | None:
     """Создает тикет с вопросом клиента и возвращает его номер. None – это сообщение уже сохраняли."""
     # Все записи в одной транзакции, при ошибке не сохранится ничего
     async with pool.connection() as conn:
@@ -33,8 +35,8 @@ async def save_question(pool: AsyncConnectionPool, update_id: int, chat_id: int,
         (ticket_id,) = await cur.fetchone()
 
         await conn.execute(
-            "INSERT INTO messages (ticket_id, author, text) VALUES (%s, 'client', %s)",
-            (ticket_id, text),
+            "INSERT INTO messages (ticket_id, author, text, telegram_message_id) VALUES (%s, 'client', %s, %s)",
+            (ticket_id, text, telegram_message_id),
         )
         return ticket_id
 
@@ -91,7 +93,7 @@ async def ticket_details(pool: AsyncConnectionPool, ticket_id: int) -> tuple[dic
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 "SELECT id, status, category, priority, sentiment, wants_human, "
-                "decision, decision_reason, answer "
+                "decision, decision_reason, answer, operator_id "
                 "FROM public.tickets WHERE id = %s",
                 (ticket_id,),
             )
@@ -119,3 +121,17 @@ async def confirm_operator_reply(
         )
         (saved,) = await cur.fetchone()
         return saved
+
+
+async def close_operator_ticket(pool: AsyncConnectionPool, ticket_id: int, operator_id: int) -> int | None:
+    """Закрывает тикет после ручного ответа и возвращает чат клиента для уведомления."""
+    async with pool.connection() as conn:
+        # Повторное нажатие и другой оператор не меняют уже закрытое обращение
+        cur = await conn.execute(
+            "UPDATE public.tickets SET status = 'closed', closed_at = clock_timestamp(), "
+            "closed_by = %s, close_after = NULL "
+            "WHERE id = %s AND operator_id = %s AND status = 'waiting_client' RETURNING chat_id",
+            (operator_id, ticket_id, operator_id),
+        )
+        row = await cur.fetchone()
+        return row[0] if row is not None else None

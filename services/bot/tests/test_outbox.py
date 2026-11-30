@@ -8,6 +8,7 @@ import pytest
 from aiogram import Bot
 from aiogram.exceptions import TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter, TelegramServerError
 from aiogram.methods import SendMessage
+from aiogram.types import ReplyParameters
 from pydantic import SecretStr
 
 from support_bot import main as bot_main, outbox
@@ -18,7 +19,7 @@ def task():
     return outbox.OutboxTask(
         id=1, ticket_id=15, reply_round=1, attempts=1, action="send_client_reply",
         chat_id=123, current_round=1, ticket_status="ready", decision="auto",
-        decision_reason=None, answer="Ваш заказ уже в пути.", question="Где мой заказ?",
+        decision_reason=None, answer="Ваш заказ уже в пути.", question="Где мой заказ?", question_message_id=15,
     )
 
 
@@ -56,11 +57,20 @@ async def test_empty_queue_does_not_call_telegram(bot, store, settings):
     store.confirm.assert_not_awaited()
 
 
-async def test_auto_reply_is_confirmed_with_telegram_receipt(bot, store, settings, task):
-    # Готовый текст отправляется в чат клиента, а в БД передается ответ Telegram с ID сообщения
+@pytest.mark.parametrize("question_message_id", [
+    15,  # Автоответ привязан к исходному сообщению, удаление вопроса не мешает отправке
+    None,  # Для старого обращения отправляем автоответ без привязки
+])
+async def test_auto_reply_is_confirmed_with_telegram_receipt(bot, store, settings, task, question_message_id):
+    # Бот использует ID вопроса при отправке и передает в БД подтверждение отдельного сообщения
+    task = replace(task, question_message_id=question_message_id)
+    store.claim.return_value = task
     assert await outbox.process_next(bot, store.pool, settings)
 
-    bot.send_message.assert_awaited_once_with(chat_id=123, text=task.answer)
+    reply = None if question_message_id is None else ReplyParameters(
+        message_id=question_message_id, allow_sending_without_reply=True,
+    )
+    bot.send_message.assert_awaited_once_with(chat_id=123, text=task.answer, reply_parameters=reply)
     store.confirm.assert_awaited_once_with(store.pool, task, bot.send_message.return_value)
     store.finish.assert_not_awaited()
 

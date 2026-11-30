@@ -8,7 +8,7 @@ from typing import Literal
 import psycopg
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramRetryAfter, TelegramServerError
-from aiogram.types import Message
+from aiogram.types import Message, ReplyParameters
 from psycopg.rows import class_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -41,6 +41,7 @@ class OutboxTask:
     decision_reason: str | None
     answer: str | None
     question: str | None
+    question_message_id: int | None
 
 
 async def claim_next(pool: AsyncConnectionPool) -> OutboxTask | None:
@@ -61,10 +62,13 @@ async def claim_next(pool: AsyncConnectionPool) -> OutboxTask | None:
                 )
                 SELECT c.*, t.chat_id, t.reply_round AS current_round, t.status AS ticket_status,
                        t.decision, t.decision_reason, t.answer,
-                       (SELECT m.text FROM public.messages AS m
-                        WHERE m.ticket_id = t.id AND m.author = 'client'
-                        ORDER BY m.id DESC LIMIT 1) AS question
+                       question.text AS question, question.telegram_message_id AS question_message_id
                 FROM claimed AS c JOIN public.tickets AS t ON t.id = c.ticket_id
+                LEFT JOIN LATERAL (
+                    SELECT m.text, m.telegram_message_id FROM public.messages AS m
+                    WHERE m.ticket_id = t.id AND m.author = 'client'
+                    ORDER BY m.id DESC LIMIT 1
+                ) AS question ON TRUE
                 """)
             return await cur.fetchone()
 
@@ -145,7 +149,11 @@ async def process_next(bot: Bot, pool: AsyncConnectionPool, settings: BotSetting
 
     try:
         if task.action == 'send_client_reply':
-            receipt = await bot.send_message(chat_id=task.chat_id, text=task.answer)
+            # Для старых тикетов без ID или удаленного вопроса Telegram отправит обычное сообщение
+            reply = None
+            if task.question_message_id is not None:
+                reply = ReplyParameters(message_id=task.question_message_id, allow_sending_without_reply=True)
+            receipt = await bot.send_message(chat_id=task.chat_id, text=task.answer, reply_parameters=reply)
         else:
             receipt = await bot.send_message(
                 chat_id=settings.operator_chat_id,

@@ -7,10 +7,10 @@ from aiogram import Dispatcher
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.filters import CommandObject
 from aiogram.methods import SendMessage
-from aiogram.types import Update
+from aiogram.types import Message, Update
 
 from support_bot import db, texts
-from support_bot.handlers.operator import GROUP_CHAT, chat_id, router, ticket_command
+from support_bot.handlers.operator import GROUP_CHAT, chat_id, close_ticket, router, ticket_command
 from support_bot.handlers.reply import OperatorReply, ReplyCard, pending_cards, router as reply_router, send_reply, start_reply
 
 
@@ -75,7 +75,13 @@ async def test_send_uses_chat_from_ticket(monkeypatch, saved, save_error):
     card_text = "Обращение #15\n\nОбработал: Иван Петров"
     if not saved:
         card_text += "\nОтвет отправлен, история не сохранена."
-    bot.edit_message_text.assert_awaited_once_with(chat_id=-100222, message_id=77, text=card_text)
+    bot.edit_message_text.assert_awaited_once()
+    edit = bot.edit_message_text.await_args.kwargs
+    assert (edit["chat_id"], edit["message_id"], edit["text"]) == (-100222, 77, card_text)
+    if saved:
+        assert edit["reply_markup"].inline_keyboard[0][0].callback_data == "close:15"
+    else:
+        assert edit["reply_markup"] is None
     expected = "Ответ на обращение #15 отправлен." if saved else texts.REPLY_SAVE_FAILED
     message.answer.assert_awaited_once_with(expected)
 
@@ -417,3 +423,67 @@ def test_ticket_details_shows_unclassified_fields():
     assert "Просьба об операторе: Не определено" in answer
     assert "Сообщений пока нет" in answer
     assert not entities
+
+
+@pytest.mark.parametrize("owner_id", [123, 456])
+async def test_ticket_command_shows_close_button_to_owner(monkeypatch, owner_id):
+    # Кнопку получает назначенный оператор, когда обращение ожидает клиента
+    ticket = {"id": 15, "status": "waiting_client", "category": None, "priority": None,
+              "sentiment": None, "wants_human": None, "operator_id": owner_id}
+    monkeypatch.setattr(db, "ticket_details", AsyncMock(return_value=(ticket, [])))
+    message = AsyncMock()
+    message.chat.id = -100222
+    message.from_user.id = 123
+    settings = SimpleNamespace(operator_chat_id=-100222, operator_ids=[123, 456])
+
+    await ticket_command(message, CommandObject(args="15"), settings, pool=object())
+
+    keyboard = message.answer.await_args.kwargs["reply_markup"]
+    if owner_id == 123:
+        assert keyboard.inline_keyboard[0][0].callback_data == "close:15"
+    else:
+        assert keyboard is None
+
+
+@pytest.fixture
+def close_callback():
+    callback = AsyncMock(data="close:15")
+    callback.from_user.id = 123
+    callback.message = AsyncMock(spec=Message)
+    callback.message.chat = SimpleNamespace(id=-100222)
+    callback.message.message_id = 77
+    callback.message.text = "Обращение #15\nОбработал: Иван Петров"
+    callback.message.entities = None
+    return callback
+
+
+async def test_close_ticket_updates_card_and_notifies_client(monkeypatch, close_callback):
+    # База закрывает тикет, бот обновляет карточку и сообщает клиенту о закрытии
+    close = AsyncMock(return_value=111)
+    monkeypatch.setattr(db, "close_operator_ticket", close)
+    bot = AsyncMock()
+    pool = object()
+    settings = SimpleNamespace(operator_chat_id=-100222, operator_ids=[123])
+
+    await close_ticket(close_callback, bot, settings, pool)
+
+    close.assert_awaited_once_with(pool, 15, 123)
+    close_callback.answer.assert_awaited_once_with(texts.TICKET_CLOSED)
+    bot.edit_message_text.assert_awaited_once_with(
+        chat_id=-100222, message_id=77,
+        text=f"{close_callback.message.text}\n\n{texts.TICKET_CLOSED}", entities=None, parse_mode=None,
+    )
+    bot.send_message.assert_awaited_once_with(chat_id=111, text=texts.closed_notice(15))
+
+
+async def test_close_ticket_does_not_notify_when_database_refuses(monkeypatch, close_callback):
+    # Чужой или уже закрытый тикет не меняется, клиенту повтор ничего не отправляет
+    monkeypatch.setattr(db, "close_operator_ticket", AsyncMock(return_value=None))
+    bot = AsyncMock()
+    settings = SimpleNamespace(operator_chat_id=-100222, operator_ids=[123])
+
+    await close_ticket(close_callback, bot, settings, pool=object())
+
+    close_callback.answer.assert_awaited_once_with(texts.CLOSE_TICKET_UNAVAILABLE, show_alert=True)
+    bot.edit_message_text.assert_not_awaited()
+    bot.send_message.assert_not_awaited()
