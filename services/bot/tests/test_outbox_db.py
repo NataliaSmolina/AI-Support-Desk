@@ -13,6 +13,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import CommandObject
 from aiogram.methods import SendMessage
+from aiogram.types import ReplyParameters
 from psycopg_pool import AsyncConnectionPool
 
 from ai_clients.llm import Category, Classification, Priority, Sentiment
@@ -180,7 +181,7 @@ async def test_worker_result_is_delivered_for_new_telegram_question(
     bot.send_message.side_effect = lambda **kwargs: SimpleNamespace(
         chat=SimpleNamespace(id=kwargs["chat_id"]), message_id=42,
     )
-    client_message = AsyncMock(text=question_text, caption=None)
+    client_message = AsyncMock(text=question_text, caption=None, message_id=77)
     client_message.chat.id = chat_id
     answer = "На возврат товара дается 14 календарных дней." if has_answer else None
     classifier = AsyncMock()
@@ -222,7 +223,10 @@ async def test_worker_result_is_delivered_for_new_telegram_question(
                 assert not await outbox.process_next(bot, flow_pool, settings)
                 bot.send_message.assert_awaited_once()
                 if has_answer:
-                    bot.send_message.assert_awaited_once_with(chat_id=chat_id, text=answer)
+                    bot.send_message.assert_awaited_once_with(
+                        chat_id=chat_id, text=answer,
+                        reply_parameters=ReplyParameters(message_id=77, allow_sending_without_reply=True),
+                    )
                     action, recipient, author = "send_client_reply", chat_id, "bot"
                 else:
                     sent = bot.send_message.await_args.kwargs

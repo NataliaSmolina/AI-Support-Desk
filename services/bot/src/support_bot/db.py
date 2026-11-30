@@ -16,7 +16,9 @@ async def open_pool(database_url: str) -> AsyncConnectionPool:
     return pool
 
 
-async def save_question(pool: AsyncConnectionPool, update_id: int, chat_id: int, text: str) -> int | None:
+async def save_question(
+    pool: AsyncConnectionPool, update_id: int, chat_id: int, text: str, *, telegram_message_id: int | None = None,
+) -> int | None:
     """Создает тикет с вопросом клиента и возвращает его номер. None – это сообщение уже сохраняли."""
     # Все записи в одной транзакции, при ошибке не сохранится ничего
     async with pool.connection() as conn:
@@ -33,8 +35,8 @@ async def save_question(pool: AsyncConnectionPool, update_id: int, chat_id: int,
         (ticket_id,) = await cur.fetchone()
 
         await conn.execute(
-            "INSERT INTO messages (ticket_id, author, text) VALUES (%s, 'client', %s)",
-            (ticket_id, text),
+            "INSERT INTO messages (ticket_id, author, text, telegram_message_id) VALUES (%s, 'client', %s, %s)",
+            (ticket_id, text, telegram_message_id),
         )
         return ticket_id
 
