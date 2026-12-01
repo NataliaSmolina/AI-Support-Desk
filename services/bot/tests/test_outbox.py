@@ -18,7 +18,7 @@ from support_bot import main as bot_main, outbox
 def task():
     return outbox.OutboxTask(
         id=1, ticket_id=15, reply_round=1, attempts=1, action="send_client_reply",
-        chat_id=123, current_round=1, ticket_status="ready", decision="auto",
+        chat_id=123, operator_id=None, current_round=1, ticket_status="ready", decision="auto",
         decision_reason=None, priority="normal", answer="Ваш заказ уже в пути.", question="Где мой заказ?",
         question_message_id=15,
     )
@@ -153,6 +153,9 @@ async def test_telegram_rate_limit_reschedules_task(bot, store, settings, task):
     ({"action": "notify_operator", "ticket_status": "waiting_operator"}, None, "не настроен чат операторов"),
     # Закрытое обращение нельзя заново передавать оператору этой задачей
     ({"action": "notify_operator", "ticket_status": "closed"}, -100222, "уведомление для этого обращения недоступно"),
+    # Задача с уточнением без номера раунда тоже отклоняется после закрытия обращения
+    ({"action": "notify_operator_followup", "reply_round": None, "ticket_status": "closed"},
+     -100222, "уведомление для этого обращения недоступно"),
     # Бот не умеет выполнять это действие из очереди
     ({"action": "unexpected"}, -100222, "неизвестное действие очереди"),
 ])

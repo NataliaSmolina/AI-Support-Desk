@@ -47,7 +47,8 @@ async def pool():
 
 async def test_question_creates_new_ticket_with_message(pool):
     # Вопрос создает тикет со статусом new и сообщение клиента, привязанное к этому тикету
-    ticket_id = await db.save_question(pool, UPDATE_ID, 111, "Где мой заказ?")
+    ticket_id, outcome = await db.accept_client_message(pool, UPDATE_ID, 111, "Где мой заказ?")
+    assert outcome == "created"
 
     cur = await pool.conn.execute(
         "SELECT t.status, t.chat_id, m.author, m.text "
@@ -59,7 +60,7 @@ async def test_question_creates_new_ticket_with_message(pool):
 
 async def test_client_sees_own_ticket_first(pool):
     # В списке клиента только что созданное обращение идет первым со статусом new
-    ticket_id = await db.save_question(pool, UPDATE_ID, 111, "Где мой заказ?")
+    ticket_id, _ = await db.accept_client_message(pool, UPDATE_ID, 111, "Где мой заказ?")
 
     tickets = await db.client_tickets(pool, 111)
 
@@ -68,17 +69,17 @@ async def test_client_sees_own_ticket_first(pool):
 
 
 async def test_repeated_update_is_skipped(pool):
-    # Первый update_id дает номер тикета. Повтор того же события возвращает None
-    first = await db.save_question(pool, UPDATE_ID, 111, "Где мой заказ?")
-    second = await db.save_question(pool, UPDATE_ID, 111, "Где мой заказ?")
+    # Первый update_id дает номер тикета, повтор того же события помечается как duplicate
+    ticket_id, outcome = await db.accept_client_message(pool, UPDATE_ID, 111, "Где мой заказ?")
+    duplicate = await db.accept_client_message(pool, UPDATE_ID, 111, "Где мой заказ?")
 
-    assert first is not None
-    assert second is None
+    assert ticket_id is not None and outcome == "created"
+    assert duplicate == (None, "duplicate")
 
 
 async def test_operator_ticket_returns_delivery_target(pool):
     # По номеру тикета получаем чат клиента, текущий раунд и назначение
-    ticket_id = await db.save_question(pool, UPDATE_ID, 111, "Где мой заказ?")
+    ticket_id, _ = await db.accept_client_message(pool, UPDATE_ID, 111, "Где мой заказ?")
 
     assert await db.operator_ticket(pool, ticket_id) == db.OperatorTicket(111, 1, "new", None)
     assert await db.operator_ticket(pool, -1) is None
@@ -88,7 +89,7 @@ async def test_operator_claim_and_confirmation_update_ticket(pool):
     # Назначение остается за первым оператором, а подтверждение меняет статус и историю
     question = "Где мой заказ?"
     reply = "Заказ '123' в пути."
-    ticket_id = await db.save_question(pool, UPDATE_ID, 111, question)
+    ticket_id, _ = await db.accept_client_message(pool, UPDATE_ID, 111, question)
     await pool.conn.execute("UPDATE tickets SET status = 'waiting_operator' WHERE id = %s", (ticket_id,))
 
     claimed = db.OperatorTicket(111, 1, "operator_processing", 123)
@@ -110,11 +111,10 @@ async def test_operator_claim_and_confirmation_update_ticket(pool):
 
 
 async def test_assigned_operator_can_close_after_reply_once(pool):
-    # Закрыть может только назначенный оператор после ответа, повтор не возвращает чат клиента
-    ticket_id = await db.save_question(pool, UPDATE_ID, 111, "Где мой заказ?")
+    # Назначенный оператор закрывает тикет после ответа только один раз
+    ticket_id, _ = await db.accept_client_message(pool, UPDATE_ID, 111, "Где мой заказ?")
     await pool.conn.execute("UPDATE tickets SET status = 'waiting_operator' WHERE id = %s", (ticket_id,))
     await db.claim_operator_ticket(pool, ticket_id, 123)
-    assert await db.close_operator_ticket(pool, ticket_id, 123) is None
     assert await db.confirm_operator_reply(pool, ticket_id, 1, 123, "Заказ в пути.")
 
     assert await db.close_operator_ticket(pool, ticket_id, 456) is None
@@ -130,7 +130,7 @@ async def test_assigned_operator_can_close_after_reply_once(pool):
 
 async def test_ticket_details_returns_recent_messages(pool):
     # Получаем данные тикета и пять последних сообщений по порядку, каждое до 300 символов
-    ticket_id = await db.save_question(pool, UPDATE_ID, 111, "Первый вопрос")
+    ticket_id, _ = await db.accept_client_message(pool, UPDATE_ID, 111, "Первый вопрос")
     for number in range(6):
         await pool.conn.execute(
             "INSERT INTO messages (ticket_id, author, text) VALUES (%s, 'operator', %s)",

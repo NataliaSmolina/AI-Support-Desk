@@ -35,28 +35,42 @@ pending_cards: dict[tuple[int, int], ReplyCard] = {}
 
 
 @router.callback_query(F.data.startswith(REPLY_CALLBACK_PREFIX))
-async def open_reply(callback: CallbackQuery, bot: Bot, settings: BotSettings) -> None:
-    if callback.from_user.id not in settings.operator_ids:
+async def open_reply(
+    callback: CallbackQuery, bot: Bot, settings: BotSettings, state: FSMContext,
+    pool: AsyncConnectionPool | None = None,
+) -> None:
+    operator_id = callback.from_user.id
+    if operator_id not in settings.operator_ids:
         await callback.answer(texts.NOT_OPERATOR, show_alert=True)
         return
     card = callback.message
     number = (callback.data or "").removeprefix(REPLY_CALLBACK_PREFIX)
     if (
         not isinstance(card, Message)
-        or card.chat.id != settings.operator_chat_id
+        or (
+            card.chat.id != settings.operator_chat_id
+            and not (card.chat.type == "private" and card.chat.id == operator_id)
+        )
         or not card.text
         or not re.fullmatch(r"[1-9][0-9]{0,18}", number)
+        or int(number) > 9_223_372_036_854_775_807
         or not card.text.startswith(f"Обращение #{number}\n")
     ):
         await callback.answer(texts.REPLY_LINK_INVALID, show_alert=True)
+        return
+    selection = ReplyCard(int(number), card.chat.id, card.message_id, card.text)
+    if card.chat.type == "private":
+        if await state.get_state() is not None:
+            await callback.answer(texts.REPLY_ALREADY_OPEN, show_alert=True)
+            return
+        await callback.answer()
+        await begin_reply(card, selection, operator_id, state, pool)
         return
     username = (await bot.me()).username
     if not username:
         await callback.answer(texts.REPLY_LINK_INVALID, show_alert=True)
         return
-    pending_cards[bot.id, callback.from_user.id] = ReplyCard(
-        int(number), card.chat.id, card.message_id, card.text,
-    )
+    pending_cards[bot.id, operator_id] = selection
     await callback.answer(url=f"https://t.me/{username}?start={REPLY_START_PREFIX}{number}")
 
 
@@ -90,10 +104,16 @@ async def start_reply(
     if card is None or card.ticket_id != ticket_id:
         await message.answer(texts.REPLY_OPEN_FROM_CARD)
         return
+    await begin_reply(message, card, message.from_user.id, state, pool)
+
+
+async def begin_reply(
+    message: Message, card: ReplyCard, operator_id: int, state: FSMContext, pool: AsyncConnectionPool | None,
+) -> None:
     if pool is None:
         await message.answer(texts.TICKET_UNAVAILABLE)
         return
-    operator_id = message.from_user.id
+    ticket_id = card.ticket_id
     try:
         # Закрепляем тикет, когда оператор открывает ввод в личке
         ticket = await db.claim_operator_ticket(pool, ticket_id, operator_id)
@@ -115,6 +135,7 @@ async def start_reply(
         reply_markup=ForceReply(input_field_placeholder="Ответ клиенту"),
     )
     # Пока Telegram отправлял подсказку, оператор мог нажать на другую карточку
+    key = (state.key.bot_id, operator_id)
     if pending_cards.get(key) is card:
         pending_cards.pop(key)
     # Запоминаем раунд, чтобы подсказка подходила только к этому этапу переписки

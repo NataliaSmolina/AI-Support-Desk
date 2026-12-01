@@ -31,10 +31,11 @@ STALE_SEND_AFTER_S = 120
 class OutboxTask:
     id: int
     ticket_id: int
-    reply_round: int
+    reply_round: int | None
     attempts: int
     action: str
     chat_id: int
+    operator_id: int | None
     current_round: int
     ticket_status: str
     decision: str | None
@@ -59,16 +60,20 @@ async def claim_next(pool: AsyncConnectionPool) -> OutboxTask | None:
                     UPDATE public.bot_outbox AS o
                     SET status = 'sending', attempts = o.attempts + 1, locked_at = clock_timestamp()
                     FROM picked WHERE o.id = picked.id
-                    RETURNING o.id, o.ticket_id, o.reply_round, o.attempts, o.action
+                    RETURNING o.id, o.ticket_id, o.reply_round, o.attempts, o.action, o.client_message_id
                 )
-                SELECT c.*, t.chat_id, t.reply_round AS current_round, t.status AS ticket_status,
+                SELECT c.id, c.ticket_id, c.reply_round, c.attempts, c.action,
+                       t.chat_id, t.operator_id, t.reply_round AS current_round, t.status AS ticket_status,
                        t.decision, t.decision_reason, t.priority, t.answer,
                        question.text AS question, question.telegram_message_id AS question_message_id
                 FROM claimed AS c JOIN public.tickets AS t ON t.id = c.ticket_id
                 LEFT JOIN LATERAL (
                     SELECT m.text, m.telegram_message_id FROM public.messages AS m
                     WHERE m.ticket_id = t.id AND m.author = 'client'
-                    ORDER BY m.id DESC LIMIT 1
+                        AND (c.client_message_id IS NULL OR m.id = c.client_message_id)
+                    -- Первая карточка показывает исходный вопрос, даже если уточнение уже в очереди
+                    ORDER BY CASE WHEN c.action = 'notify_operator' AND c.reply_round = 1 THEN m.id END,
+                             m.id DESC LIMIT 1
                 ) AS question ON TRUE
                 """)
             return await cur.fetchone()
@@ -121,15 +126,19 @@ async def _confirm_auto_reply(pool: AsyncConnectionPool, task: OutboxTask, recei
 
 
 def _delivery_error(task: OutboxTask, settings: BotSettings) -> str | None:
-    if task.reply_round != task.current_round:
+    followup = task.action == 'notify_operator_followup'
+    if not followup and task.reply_round != task.current_round:
         return "устаревший раунд обращения"
     if task.action == 'send_client_reply':
         if task.ticket_status != 'ready' or task.decision != 'auto' or not (task.answer or '').strip():
             return "автоответ для этого обращения недоступен"
-    elif task.action == 'notify_operator':
-        if task.ticket_status not in {'waiting_operator', 'operator_processing'} or not task.question:
+    elif task.action == 'notify_operator' or followup:
+        available_statuses = {'waiting_operator', 'operator_processing'}
+        if followup:
+            available_statuses.add('waiting_client')
+        if task.ticket_status not in available_statuses or not task.question:
             return "уведомление для этого обращения недоступно"
-        if settings.operator_chat_id is None:
+        if task.operator_id is None and settings.operator_chat_id is None:
             return "не настроен чат операторов"
     else:
         return "неизвестное действие очереди"
@@ -157,10 +166,11 @@ async def process_next(bot: Bot, pool: AsyncConnectionPool, settings: BotSetting
             receipt = await bot.send_message(chat_id=task.chat_id, text=task.answer, reply_parameters=reply)
         else:
             receipt = await bot.send_message(
-                chat_id=settings.operator_chat_id,
-                message_thread_id=settings.operator_thread_id,
+                chat_id=task.operator_id if task.operator_id is not None else settings.operator_chat_id,
+                message_thread_id=settings.operator_thread_id if task.operator_id is None else None,
                 text=texts.card(
                     task.question, task.ticket_id, reason=task.decision_reason, priority=task.priority,
+                    followup=task.action == 'notify_operator_followup',
                 ),
                 reply_markup=reply_keyboard(task.ticket_id),
             )
@@ -175,7 +185,7 @@ async def process_next(bot: Bot, pool: AsyncConnectionPool, settings: BotSetting
         logger.warning("Telegram отклонил задачу %s: %s", task.id, type(exc).__name__)
     else:
         try:
-            if task.action == 'notify_operator':
+            if task.action != 'send_client_reply':
                 await _finish(pool, task, 'sent', receipt=receipt)
             elif not await _confirm_auto_reply(pool, task, receipt):
                 await _finish(pool, task, 'unknown', error="база не подтвердила автоответ", receipt=receipt)

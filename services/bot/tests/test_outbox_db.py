@@ -89,8 +89,8 @@ async def seed_ticket(conn, *, action="send_client_reply"):
 
 
 @pytest.mark.parametrize(("action", "recipient", "status", "history"), [
-    # Автоответ записывается от имени бота, тикет переходит в waiting_client
-    ("send_client_reply", 123, "waiting_client", [("client", "Где мой заказ?"), ("bot", "Заказ в пути.")]),
+    # Автоответ записывается от имени бота и закрывает тикет
+    ("send_client_reply", 123, "closed", [("client", "Где мой заказ?"), ("bot", "Заказ в пути.")]),
     # Карточка уходит в группу. В истории пока есть только вопрос, тикет ждет оператора
     ("notify_operator", -100222, "waiting_operator", [("client", "Где мой заказ?")]),
 ])
@@ -105,15 +105,76 @@ async def test_successful_delivery_saves_receipt_once(pool, bot, settings, actio
     bot.send_message.assert_awaited_once()
     cursor = await pool.conn.execute(
         "SELECT o.status, o.attempts, o.telegram_chat_id, o.telegram_message_id, "
-        "o.sent_at IS NOT NULL, o.locked_at IS NULL, t.status, t.close_after IS NOT NULL "
+        "o.sent_at IS NOT NULL, o.locked_at IS NULL, t.status, t.closed_at IS NOT NULL "
         "FROM public.bot_outbox AS o JOIN public.tickets AS t ON t.id = o.ticket_id WHERE o.id = %s",
         (outbox_id,),
     )
-    assert await cursor.fetchone() == ("sent", 1, recipient, 42, True, True, status, status == "waiting_client")
+    assert await cursor.fetchone() == ("sent", 1, recipient, 42, True, True, status, status == "closed")
     cursor = await pool.conn.execute(
         "SELECT author, text FROM public.messages WHERE ticket_id = %s ORDER BY id", (ticket_id,),
     )
     assert await cursor.fetchall() == history
+
+
+async def test_operator_conversation_delivers_each_followup_until_closed(pool, bot, settings):
+    # Уточнения идут в группу до назначения, затем только ответственному оператору
+    ticket_id, _ = await seed_ticket(pool.conn, action="notify_operator")
+    bot.send_message.side_effect = lambda **kwargs: SimpleNamespace(
+        chat=SimpleNamespace(id=kwargs["chat_id"]), message_id=42,
+    )
+    early_message = "Заказ уже оплачен."
+    assert await db.accept_client_message(pool, 101, 123, early_message) == (ticket_id, "continued")
+
+    assert await outbox.process_next(bot, pool, settings)
+    assert await outbox.process_next(bot, pool, settings)
+    first_card, early_card = bot.send_message.await_args_list
+    assert first_card.kwargs["chat_id"] == early_card.kwargs["chat_id"] == settings.operator_chat_id
+    assert "Вопрос клиента:\nГде мой заказ?" in first_card.kwargs["text"]
+    assert f"Уточнение клиента:\n{early_message}" in early_card.kwargs["text"]
+
+    operator_id = 802
+    await db.claim_operator_ticket(pool, ticket_id, operator_id)
+    assert (await db.claim_operator_ticket(pool, ticket_id, 999)).operator_id == operator_id
+    reply = "Заказ в пути."
+    assert await db.confirm_operator_reply(pool, ticket_id, 1, operator_id, reply)
+
+    followups = ["Получится забрать завтра?", "Номер заказа 48213."]
+    for update_id, text in enumerate(followups, start=102):
+        assert await db.accept_client_message(
+            pool, update_id, 123, text, telegram_message_id=update_id + 100,
+        ) == (ticket_id, "continued")
+    assert await db.accept_client_message(pool, 103, 123, followups[1]) == (None, "duplicate")
+    assert await db.operator_ticket(pool, ticket_id) == db.OperatorTicket(123, 2, "operator_processing", operator_id)
+
+    for text in followups:
+        assert await outbox.process_next(bot, pool, settings)
+        sent = bot.send_message.await_args.kwargs
+        assert sent["chat_id"] == operator_id and sent["message_thread_id"] is None
+        assert f"Обращение #{ticket_id}\n" in sent["text"]
+        assert f"Уточнение клиента:\n{text}" in sent["text"]
+        assert sent["reply_markup"].inline_keyboard[0][0].callback_data == f"reply:{ticket_id}"
+    assert not await outbox.process_next(bot, pool, settings)
+
+    final_message = "Спасибо, вопрос решен."
+    assert await db.accept_client_message(pool, 104, 123, final_message) == (ticket_id, "continued")
+    assert await db.close_operator_ticket(pool, ticket_id, 999) is None
+    assert await db.close_operator_ticket(pool, ticket_id, operator_id) == 123
+    assert not await outbox.process_next(bot, pool, settings)
+    cursor = await pool.conn.execute(
+        "SELECT status FROM public.bot_outbox WHERE ticket_id = %s AND action = 'notify_operator_followup' ORDER BY id",
+        (ticket_id,),
+    )
+    assert await cursor.fetchall() == [("sent",), ("sent",), ("sent",), ("failed",)]
+
+    new_ticket_id, outcome = await db.accept_client_message(pool, 105, 123, "Как оформить возврат?")
+    assert outcome == "created" and new_ticket_id != ticket_id
+    cursor = await pool.conn.execute(
+        "SELECT text, telegram_message_id FROM public.messages WHERE ticket_id = %s ORDER BY id", (ticket_id,),
+    )
+    assert await cursor.fetchall() == [
+        ("Где мой заказ?", None), (early_message, None), (reply, None),
+        (followups[0], 202), (followups[1], 203), (final_message, None),
+    ]
 
 
 async def test_rate_limited_task_only_retries_when_due(pool, bot, settings):
@@ -264,7 +325,7 @@ async def test_worker_result_is_delivered_for_new_telegram_question(
                     )
                     assert await cur.fetchall() == [(action, "sent", recipient)]
                 details, history = await db.ticket_details(flow_pool, ticket_id)
-                assert details["status"] == "waiting_client"
+                assert details["status"] == ("closed" if has_answer else "waiting_client")
                 assert [(message["author"], message["text"]) for message in history] == [
                     ("client", question_text), (author, answer),
                 ]

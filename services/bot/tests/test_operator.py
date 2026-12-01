@@ -187,8 +187,9 @@ async def test_old_button_is_rejected_by_router(data):
     callback.answer.assert_awaited_once_with(texts.CARD_OUTDATED, show_alert=True)
 
 
-async def test_reply_link_and_cancel_through_dispatcher(monkeypatch):
-    # Проверяем весь переход от кнопки в группе до отмены ответа в личке через Dispatcher
+@pytest.mark.parametrize(("card_chat_id", "chat_type"), [(-100222, "supergroup"), (123, "private")])
+async def test_reply_card_and_cancel_through_dispatcher(monkeypatch, card_chat_id, chat_type):
+    # Кнопка работает через ссылку из группы и открывает ответ сразу из лички
     bot = AsyncMock()
     bot.id = 44
     bot.return_value = SimpleNamespace(message_id=42)
@@ -213,7 +214,6 @@ async def test_reply_link_and_cancel_through_dispatcher(monkeypatch):
         await dispatcher.feed_update(bot, update)
 
     try:
-        # Кнопка тикета №15 возвращает ссылку для перехода в личный чат
         await dispatcher.feed_update(bot, Update.model_validate({
             "update_id": 10,
             "callback_query": {
@@ -224,20 +224,22 @@ async def test_reply_link_and_cancel_through_dispatcher(monkeypatch):
                 "message": {
                     "message_id": 77,
                     "date": 1,
-                    "chat": {"id": -100222, "type": "supergroup"},
+                    "chat": {"id": card_chat_id, "type": chat_type},
                     "text": "Обращение #15\nВопрос клиента",
                 },
             },
         }))
-        assert bot.await_args.args[0].url == "https://t.me/support_bot?start=reply_15"
+        if chat_type == "supergroup":
+            assert bot.await_args.args[0].url == "https://t.me/support_bot?start=reply_15"
+            await send_command(1, 123, "/start reply_15")
 
-        # Переход по ссылке запоминает номер тикета, подсказку и исходную карточку
-        await send_command(1, 123, "/start reply_15")
+        # Подсказка запоминает номер тикета и исходную карточку
+        assert bot.await_args.args[0].text.startswith(f"{texts.REPLY_PROMPT_PREFIX}15")
         claim.assert_awaited_once_with(pool, 15, 123)
         state = dispatcher.fsm.get_context(bot=bot, chat_id=123, user_id=123)
         assert await state.get_data() == {
             "ticket_id": 15, "reply_round": 1, "prompt_id": 42,
-            "card": ReplyCard(15, -100222, 77, "Обращение #15\nВопрос клиента"),
+            "card": ReplyCard(15, card_chat_id, 77, "Обращение #15\nВопрос клиента"),
         }
 
         # Пользователь вне списка операторов не может открыть ответ по ссылке
@@ -426,9 +428,10 @@ def test_ticket_details_shows_unclassified_fields():
 
 
 @pytest.mark.parametrize("owner_id", [123, 456])
-async def test_ticket_command_shows_close_button_to_owner(monkeypatch, owner_id):
-    # Кнопку получает назначенный оператор, когда обращение ожидает клиента
-    ticket = {"id": 15, "status": "waiting_client", "category": None, "priority": None,
+@pytest.mark.parametrize("status", ["operator_processing", "waiting_client"])
+async def test_ticket_command_shows_close_button_to_owner(monkeypatch, owner_id, status):
+    # Кнопку получает назначенный оператор при работе над тикетом и в ожидании клиента
+    ticket = {"id": 15, "status": status, "category": None, "priority": None,
               "sentiment": None, "wants_human": None, "operator_id": owner_id}
     monkeypatch.setattr(db, "ticket_details", AsyncMock(return_value=(ticket, [])))
     message = AsyncMock()
@@ -457,8 +460,10 @@ def close_callback():
     return callback
 
 
-async def test_close_ticket_updates_card_and_notifies_client(monkeypatch, close_callback):
-    # База закрывает тикет, бот обновляет карточку и сообщает клиенту о закрытии
+@pytest.mark.parametrize(("card_chat_id", "chat_type"), [(-100222, "supergroup"), (123, "private")])
+async def test_close_ticket_updates_card_and_notifies_client(monkeypatch, close_callback, card_chat_id, chat_type):
+    # Закрытие обновляет карточку в группе или личке и сообщает об этом клиенту
+    close_callback.message.chat = SimpleNamespace(id=card_chat_id, type=chat_type)
     close = AsyncMock(return_value=111)
     monkeypatch.setattr(db, "close_operator_ticket", close)
     bot = AsyncMock()
@@ -470,7 +475,7 @@ async def test_close_ticket_updates_card_and_notifies_client(monkeypatch, close_
     close.assert_awaited_once_with(pool, 15, 123)
     close_callback.answer.assert_awaited_once_with(texts.TICKET_CLOSED)
     bot.edit_message_text.assert_awaited_once_with(
-        chat_id=-100222, message_id=77,
+        chat_id=card_chat_id, message_id=77,
         text=f"{close_callback.message.text}\n\n{texts.TICKET_CLOSED}", entities=None, parse_mode=None,
     )
     bot.send_message.assert_awaited_once_with(chat_id=111, text=texts.closed_notice(15))

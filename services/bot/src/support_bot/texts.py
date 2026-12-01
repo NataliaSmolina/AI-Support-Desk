@@ -21,6 +21,7 @@ def accepted(ticket_id: int) -> str:
     """Подтверждение приема сохраненного обращения."""
     return f"Вопрос получен, номер обращения #{ticket_id}. Ответ придёт в этот чат."
 
+
 # База недоступна: вопрос не сохранился, клиент должен знать, что ждать нечего
 SAVE_FAILED = "Не удалось принять вопрос. Попробуйте, пожалуйста, ещё раз через пару минут."
 
@@ -31,7 +32,7 @@ ATTACHMENT_IGNORED = "⚠️ Вложение (фото или файл) не о
 
 BUTTON_REPLY = "Ответить"
 BUTTON_CLOSE = "Закрыть тикет"
-CLOSE_TICKET_UNAVAILABLE = "Закрыть обращение после ответа может только назначенный оператор."
+CLOSE_TICKET_UNAVAILABLE = "Закрыть открытое обращение может только назначенный оператор."
 TICKET_CLOSED = "Обращение закрыто."
 
 PRIORITY_NAMES = {
@@ -45,10 +46,13 @@ def closed_notice(ticket_id: int) -> str:
     return f"Обращение #{ticket_id} закрыто. Если у вас есть новый вопрос, напишите сюда."
 
 
-def card(question: str, ticket_id: int, *, reason: str | None = None, priority: str | None = None) -> str:
+def card(
+    question: str, ticket_id: int, *, reason: str | None = None, priority: str | None = None, followup: bool = False,
+) -> str:
     reason = reason or "Требуется ответ оператора"
     priority_name = PRIORITY_NAMES.get(priority or "", "Не определен")
-    return f"Обращение #{ticket_id}\nПриоритет: {priority_name}\n{reason}\n\nВопрос клиента:\n{question[:1800]}"
+    heading = "Уточнение клиента" if followup else "Вопрос клиента"
+    return f"Обращение #{ticket_id}\nПриоритет: {priority_name}\n{reason}\n\n{heading}:\n{question[:1800]}"
 
 
 # Всплывающие окна у оператора после нажатия кнопки
