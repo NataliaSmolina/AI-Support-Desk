@@ -12,12 +12,12 @@ from ai_clients.config import AISettings, RagSettings
 from ai_clients.readiness import check_llm_ready
 from ai_clients.llm import LlmClassifier
 from ai_clients.rag import open_rag
+from ai_clients.tokenization import InputTooLongError
 
 from .config import Settings
 from .decision import Decision, Verdict, classification_escalation, decide
 from .tickets import (
     claim_ticket,
-    close_overdue,
     finish_processing,
     mark_failed,
     recover_stuck,
@@ -60,6 +60,22 @@ async def _beat(settings: Settings, ticket_id: int, worker_id: str, lost: asynci
 
 
 
+async def _answer_ticket(rag, question, history):
+    roles = {"client": "Клиент", "bot": "Бот", "operator": "Оператор"}
+    lines = [f"{roles[item['author']]}: {item['text']}" for item in history]
+
+    # Если история не помещается, убираем старые реплики. Текущий вопрос сохраняем целиком.
+    for start in range(len(lines)):
+        context = "\n".join(lines[start:])
+        try:
+            return await rag.answer_question(
+                f"Предыдущие сообщения для контекста:\n{context}\n\nТекущий вопрос клиента: {question}"
+            )
+        except InputTooLongError:
+            continue
+    return await rag.answer_question(question)
+
+
 async def handle_ticket(conn, ticket, worker_id, settings, classifier, rag):
     tid, attempt = ticket["id"], ticket["attempts"]
     lost = asyncio.Event()
@@ -78,7 +94,7 @@ async def handle_ticket(conn, ticket, worker_id, settings, classifier, rag):
         if verdict is None:
             if lost.is_set():
                 return "lost"
-            rag_result = await rag.answer_question(ticket["message"])
+            rag_result = await _answer_ticket(rag, ticket["message"], ticket.get("history", []))
             answer, source_ids = rag_result.answer, rag_result.source_ids
             verdict = decide(
                 has_sources=bool(source_ids),
@@ -190,9 +206,6 @@ async def run(settings: Settings) -> None:
             with psycopg.connect(settings.dsn) as conn:
                 while True:
                     if time.monotonic() >= next_recover:
-                        closed = close_overdue(conn)
-                        if closed:
-                            log.info("закрыты по таймауту ожидания клиента: %s", closed)
                         requeued, failed = recover_stuck(
                             conn, settings.max_attempts, settings.lock_timeout_s
                         )

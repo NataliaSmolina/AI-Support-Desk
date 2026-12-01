@@ -1,9 +1,16 @@
-# Общий файл проекта. Каждый сервис описан в своей папке (infra/*, services/*)
-# и подключается сюда одной строкой.
-# Ollama запускается на хосте. Docker Compose поднимает остальные сервисы.
+name: ai-support-desk
+
 include:
-  - infra/tei/compose.yml
-  - infra/postgres/compose.yml
-  - services/kb-index/compose.yml
   - services/bot/compose.yml
   - services/worker/compose.yml
+  - services/kb-index/compose.yml
+
+services:
+  tei-remote:
+    extends:
+      file: infra/tei/compose.yml
+      service: tei
+    ports: !reset []
+
+volumes:
+  tei-models:
