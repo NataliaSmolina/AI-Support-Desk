@@ -45,8 +45,8 @@ async def test_help_answers_with_help():
 ])
 async def test_question_saves_text_and_only_confirms_receipt(monkeypatch, text):
     # После записи бот присылает только номер тикета, даже если клиент попросил оператора
-    save = AsyncMock(return_value=15)
-    monkeypatch.setattr(db, "save_question", save)
+    save = AsyncMock(return_value=(15, "created"))
+    monkeypatch.setattr(db, "accept_client_message", save)
     message = AsyncMock()
     message.text = text
     message.caption = None
@@ -62,8 +62,8 @@ async def test_question_saves_text_and_only_confirms_receipt(monkeypatch, text):
 
 async def test_question_keeps_caption_and_warns_about_attachment(monkeypatch):
     # Подпись сохраняется как вопрос, клиент видит номер и предупреждение о вложении
-    save = AsyncMock(return_value=15)
-    monkeypatch.setattr(db, "save_question", save)
+    save = AsyncMock(return_value=(15, "created"))
+    monkeypatch.setattr(db, "accept_client_message", save)
     message = AsyncMock(text=None, caption="Где возврат?", message_id=42)
     message.chat.id = 111
     pool = object()
@@ -72,6 +72,21 @@ async def test_question_keeps_caption_and_warns_about_attachment(monkeypatch):
 
     save.assert_awaited_once_with(pool, 1, 111, "Где возврат?", telegram_message_id=42)
     assert message.answer.await_args_list == [call(texts.accepted(15)), call(texts.ATTACHMENT_IGNORED)]
+
+
+@pytest.mark.parametrize(("result", "confirmation"), [
+    ((15, "continued"), None),
+    ((None, "duplicate"), None),
+    ((None, "unavailable"), texts.SAVE_FAILED),
+])
+async def test_question_confirms_database_outcome(monkeypatch, result, confirmation):
+    # Уточнение и повтор оставляем без ответа, при отказе показываем ошибку
+    monkeypatch.setattr(db, "accept_client_message", AsyncMock(return_value=result))
+    message = AsyncMock(text="Дополнение к вопросу", caption=None, message_id=42)
+
+    await question(message, pool=object(), event_update=SimpleNamespace(update_id=1))
+
+    assert message.answer.await_args_list == ([] if confirmation is None else [call(confirmation)])
 
 
 async def test_question_without_db_is_not_accepted():
@@ -87,7 +102,7 @@ async def test_question_without_db_is_not_accepted():
 async def test_question_without_update_is_not_accepted(monkeypatch):
     # Без события Telegram бот сообщает об ошибке и не вызывает сохранение
     save = AsyncMock()
-    monkeypatch.setattr(db, "save_question", save)
+    monkeypatch.setattr(db, "accept_client_message", save)
     message = AsyncMock()
     message.text = "Где мой заказ?"
     message.caption = None
@@ -99,7 +114,7 @@ async def test_question_without_update_is_not_accepted(monkeypatch):
 
 async def test_question_db_error_tells_client(monkeypatch):
     # Ошибка записи в базу приводит к сообщению SAVE_FAILED
-    monkeypatch.setattr(db, "save_question", AsyncMock(side_effect=psycopg.OperationalError))
+    monkeypatch.setattr(db, "accept_client_message", AsyncMock(side_effect=psycopg.OperationalError))
     message = AsyncMock()
     message.text = "Где мой заказ?"
     await question(message, pool=object(), event_update=SimpleNamespace(update_id=1))

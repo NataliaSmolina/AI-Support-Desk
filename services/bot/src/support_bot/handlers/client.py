@@ -64,7 +64,7 @@ async def question(
         return
     try:
         # update_id защищает от дублей, message_id нужен для ответа на исходное сообщение
-        ticket_id = await db.save_question(
+        ticket_id, outcome = await db.accept_client_message(
             pool, event_update.update_id, message.chat.id, text, telegram_message_id=message.message_id,
         )
     except psycopg.Error:
@@ -72,12 +72,15 @@ async def question(
         await message.answer(texts.SAVE_FAILED)
         return
     # Повторное событие уже обработано.
-    if ticket_id is None:
+    if outcome == "duplicate":
         return
-    logger.info("Тикет %s от chat_id=%s", ticket_id, message.chat.id)
+    if ticket_id is None:
+        await message.answer(texts.SAVE_FAILED)
+        return
+    logger.info("Тикет %s от chat_id=%s, результат приема: %s", ticket_id, message.chat.id, outcome)
 
-    # Здесь подтверждаем прием, а дальнейшее действие бот получит из очереди после решения Worker
-    await message.answer(texts.accepted(ticket_id))
+    if outcome == "created":
+        await message.answer(texts.accepted(ticket_id))
     if message.caption:
         await message.answer(texts.ATTACHMENT_IGNORED)
 

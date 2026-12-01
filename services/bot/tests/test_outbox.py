@@ -18,8 +18,9 @@ from support_bot import main as bot_main, outbox
 def task():
     return outbox.OutboxTask(
         id=1, ticket_id=15, reply_round=1, attempts=1, action="send_client_reply",
-        chat_id=123, current_round=1, ticket_status="ready", decision="auto",
-        decision_reason=None, answer="Ваш заказ уже в пути.", question="Где мой заказ?", question_message_id=15,
+        chat_id=123, operator_id=None, current_round=1, ticket_status="ready", decision="auto",
+        decision_reason=None, priority="normal", answer="Ваш заказ уже в пути.", question="Где мой заказ?",
+        question_message_id=15,
     )
 
 
@@ -81,10 +82,18 @@ async def test_auto_reply_is_confirmed_with_telegram_receipt(bot, store, setting
     # Обращение уже в работе у оператора – карточку с уточнением тоже нужно отправить
     "operator_processing",
 ])
-async def test_operator_card_uses_configured_topic_and_latest_question(bot, store, settings, task, status):
-    # Проверяем чат и тему, причину передачи, последнее сообщение и номер тикета на кнопке
+@pytest.mark.parametrize(("priority", "label"), [
+    ("low", "Низкий"),
+    ("normal", "Обычный"),
+    ("critical", "Критический"),
+    (None, "Не определен"),
+])
+async def test_operator_card_uses_configured_topic_and_latest_question(
+    bot, store, settings, task, status, priority, label,
+):
+    # Карточка показывает приоритет, причину передачи и последнее сообщение в нужной теме
     task = replace(task, action="notify_operator", ticket_status=status, decision="escalate",
-                   decision_reason="Не найдены источники", question="Последнее уточнение")
+                   decision_reason="Не найдены источники", priority=priority, question="Последнее уточнение")
     store.claim.return_value = task
     receipt = bot.send_message.return_value
     receipt.chat.id = settings.operator_chat_id
@@ -95,6 +104,7 @@ async def test_operator_card_uses_configured_topic_and_latest_question(bot, stor
     kwargs = bot.send_message.await_args.kwargs
     assert kwargs["chat_id"] == settings.operator_chat_id
     assert kwargs["message_thread_id"] == settings.operator_thread_id
+    assert f"Приоритет: {label}\n" in kwargs["text"]
     assert "Не найдены источники" in kwargs["text"]
     assert "Последнее уточнение" in kwargs["text"]
     assert kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "reply:15"
@@ -143,6 +153,9 @@ async def test_telegram_rate_limit_reschedules_task(bot, store, settings, task):
     ({"action": "notify_operator", "ticket_status": "waiting_operator"}, None, "не настроен чат операторов"),
     # Закрытое обращение нельзя заново передавать оператору этой задачей
     ({"action": "notify_operator", "ticket_status": "closed"}, -100222, "уведомление для этого обращения недоступно"),
+    # Задача с уточнением без номера раунда тоже отклоняется после закрытия обращения
+    ({"action": "notify_operator_followup", "reply_round": None, "ticket_status": "closed"},
+     -100222, "уведомление для этого обращения недоступно"),
     # Бот не умеет выполнять это действие из очереди
     ({"action": "unexpected"}, -100222, "неизвестное действие очереди"),
 ])

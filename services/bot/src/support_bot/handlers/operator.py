@@ -1,4 +1,4 @@
-"""Сообщения и кнопки в группе операторов."""
+"""Команды группы операторов и закрытие обращений."""
 
 import logging
 import re
@@ -14,7 +14,7 @@ from support_bot import db, texts
 from support_bot.config import BotSettings
 from support_bot.keyboards import CLOSE_CALLBACK_PREFIX, close_keyboard
 
-# Хендлеры этого файла работают только в группах
+# Команды работают только в группах
 GROUP_CHAT = F.chat.type.in_({"group", "supergroup"})
 
 router = Router()
@@ -59,7 +59,7 @@ async def ticket_command(
         return
     ticket, messages = details
     reply_markup = None
-    if ticket["status"] == "waiting_client" and ticket.get("operator_id") == message.from_user.id:
+    if ticket["status"] in {"operator_processing", "waiting_client"} and ticket.get("operator_id") == message.from_user.id:
         reply_markup = close_keyboard(ticket_id)
     await message.answer(**texts.ticket_details(ticket, messages).as_kwargs(), reply_markup=reply_markup)
 
@@ -73,7 +73,10 @@ async def close_ticket(
     if (
         operator_id not in settings.operator_ids
         or not isinstance(card, Message)
-        or card.chat.id != settings.operator_chat_id
+        or (
+            card.chat.id != settings.operator_chat_id
+            and not (card.chat.type == "private" and card.chat.id == operator_id)
+        )
     ):
         await callback.answer(texts.NOT_OPERATOR, show_alert=True)
         return

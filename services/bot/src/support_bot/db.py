@@ -16,29 +16,17 @@ async def open_pool(database_url: str) -> AsyncConnectionPool:
     return pool
 
 
-async def save_question(
+async def accept_client_message(
     pool: AsyncConnectionPool, update_id: int, chat_id: int, text: str, *, telegram_message_id: int | None = None,
-) -> int | None:
-    """Создает тикет с вопросом клиента и возвращает его номер. None – это сообщение уже сохраняли."""
-    # Все записи в одной транзакции, при ошибке не сохранится ничего
+) -> tuple[int | None, str]:
+    """Возвращает номер тикета и результат приема сообщения."""
     async with pool.connection() as conn:
-        # Проверка на двойную отправку
         cur = await conn.execute(
-            "INSERT INTO tg_updates (update_id) VALUES (%s) ON CONFLICT DO NOTHING",
-            (update_id,),
+            "SELECT ticket_id, outcome FROM public.accept_client_message(%s, %s, %s, %s)",
+            (update_id, chat_id, text, telegram_message_id),
         )
-        if cur.rowcount == 0:
-            return None
-
-        # Статус 'new' база ставит сама – по нему worker находит новые тикеты
-        cur = await conn.execute("INSERT INTO tickets (chat_id) VALUES (%s) RETURNING id", (chat_id,))
-        (ticket_id,) = await cur.fetchone()
-
-        await conn.execute(
-            "INSERT INTO messages (ticket_id, author, text, telegram_message_id) VALUES (%s, 'client', %s, %s)",
-            (ticket_id, text, telegram_message_id),
-        )
-        return ticket_id
+        ticket_id, outcome = await cur.fetchone()
+        return ticket_id, outcome
 
 
 async def client_tickets(pool: AsyncConnectionPool, chat_id: int, limit: int = 5) -> list[tuple[int, str, datetime]]:
@@ -124,14 +112,12 @@ async def confirm_operator_reply(
 
 
 async def close_operator_ticket(pool: AsyncConnectionPool, ticket_id: int, operator_id: int) -> int | None:
-    """Закрывает тикет после ручного ответа и возвращает чат клиента для уведомления."""
+    """Закрывает операторский тикет и возвращает чат клиента для уведомления."""
     async with pool.connection() as conn:
-        # Повторное нажатие и другой оператор не меняют уже закрытое обращение
+        # SQL-функция проверяет владельца и снимает ожидающие уведомления по тикету
         cur = await conn.execute(
-            "UPDATE public.tickets SET status = 'closed', closed_at = clock_timestamp(), "
-            "closed_by = %s, close_after = NULL "
-            "WHERE id = %s AND operator_id = %s AND status = 'waiting_client' RETURNING chat_id",
-            (operator_id, ticket_id, operator_id),
+            "SELECT public.close_operator_ticket(id, %s), chat_id FROM public.tickets WHERE id = %s",
+            (operator_id, ticket_id),
         )
         row = await cur.fetchone()
-        return row[0] if row is not None else None
+        return row[1] if row is not None and row[0] else None
