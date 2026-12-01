@@ -18,7 +18,6 @@ from .config import Settings
 from .decision import Decision, Verdict, classification_escalation, decide
 from .tickets import (
     claim_ticket,
-    close_overdue,
     finish_processing,
     mark_failed,
     recover_stuck,
@@ -207,9 +206,6 @@ async def run(settings: Settings) -> None:
             with psycopg.connect(settings.dsn) as conn:
                 while True:
                     if time.monotonic() >= next_recover:
-                        closed = close_overdue(conn)
-                        if closed:
-                            log.info("закрыты по таймауту ожидания клиента: %s", closed)
                         requeued, failed = recover_stuck(
                             conn, settings.max_attempts, settings.lock_timeout_s
                         )

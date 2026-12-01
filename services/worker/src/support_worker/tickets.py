@@ -188,16 +188,3 @@ def recover_stuck(
     _enqueue(conn, failed_ids, "notify_operator")
     conn.commit()
     return [r[0] for r in requeued], failed_ids
-
-
-def close_overdue(conn: psycopg.Connection) -> list[int]:
-    """Закрывает обращения, по которым истёк срок ожидания клиента."""
-    rows = conn.execute(
-        "WITH due AS ("
-        "SELECT id FROM public.tickets WHERE status = 'waiting_client' AND close_after <= NOW() "
-        "ORDER BY close_after, id LIMIT 100 FOR UPDATE SKIP LOCKED"
-        ") UPDATE public.tickets t SET status = 'closed', closed_at = NOW(), close_after = NULL "
-        "FROM due WHERE t.id = due.id RETURNING t.id"
-    ).fetchall()
-    conn.commit()
-    return [row[0] for row in rows]
