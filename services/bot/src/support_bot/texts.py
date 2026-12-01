@@ -34,14 +34,21 @@ BUTTON_CLOSE = "Закрыть тикет"
 CLOSE_TICKET_UNAVAILABLE = "Закрыть обращение после ответа может только назначенный оператор."
 TICKET_CLOSED = "Обращение закрыто."
 
+PRIORITY_NAMES = {
+    "low": "Низкий",
+    "normal": "Обычный",
+    "critical": "Критический",
+}
+
 
 def closed_notice(ticket_id: int) -> str:
     return f"Обращение #{ticket_id} закрыто. Если у вас есть новый вопрос, напишите сюда."
 
 
-def card(question: str, ticket_id: int, *, reason: str | None = None) -> str:
+def card(question: str, ticket_id: int, *, reason: str | None = None, priority: str | None = None) -> str:
     reason = reason or "Требуется ответ оператора"
-    return f"Обращение #{ticket_id}\n{reason}\n\nВопрос клиента:\n{question[:1800]}"
+    priority_name = PRIORITY_NAMES.get(priority or "", "Не определен")
+    return f"Обращение #{ticket_id}\nПриоритет: {priority_name}\n{reason}\n\nВопрос клиента:\n{question[:1800]}"
 
 
 # Всплывающие окна у оператора после нажатия кнопки

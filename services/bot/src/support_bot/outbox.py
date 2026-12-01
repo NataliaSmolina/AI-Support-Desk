@@ -39,6 +39,7 @@ class OutboxTask:
     ticket_status: str
     decision: str | None
     decision_reason: str | None
+    priority: str | None
     answer: str | None
     question: str | None
     question_message_id: int | None
@@ -61,7 +62,7 @@ async def claim_next(pool: AsyncConnectionPool) -> OutboxTask | None:
                     RETURNING o.id, o.ticket_id, o.reply_round, o.attempts, o.action
                 )
                 SELECT c.*, t.chat_id, t.reply_round AS current_round, t.status AS ticket_status,
-                       t.decision, t.decision_reason, t.answer,
+                       t.decision, t.decision_reason, t.priority, t.answer,
                        question.text AS question, question.telegram_message_id AS question_message_id
                 FROM claimed AS c JOIN public.tickets AS t ON t.id = c.ticket_id
                 LEFT JOIN LATERAL (
@@ -158,7 +159,9 @@ async def process_next(bot: Bot, pool: AsyncConnectionPool, settings: BotSetting
             receipt = await bot.send_message(
                 chat_id=settings.operator_chat_id,
                 message_thread_id=settings.operator_thread_id,
-                text=texts.card(task.question, task.ticket_id, reason=task.decision_reason),
+                text=texts.card(
+                    task.question, task.ticket_id, reason=task.decision_reason, priority=task.priority,
+                ),
                 reply_markup=reply_keyboard(task.ticket_id),
             )
     except TelegramRetryAfter as exc:

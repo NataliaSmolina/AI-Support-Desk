@@ -172,7 +172,7 @@ async def test_stale_claim_is_not_sent_again(pool, bot, settings):
 async def test_worker_result_is_delivered_for_new_telegram_question(
     test_dsn, bot, settings, monkeypatch, question_text, wants_human, has_answer, reason,
 ):
-    # Проводим один тикет от приема вопроса до доставки и записи ответа в историю
+    # Проводим тикет от приема вопроса до доставки и проверяем приоритет на карточке оператора
     chat_id = uuid4().int >> 72
     update_id = chat_id
     operator_id = 802
@@ -232,6 +232,7 @@ async def test_worker_result_is_delivered_for_new_telegram_question(
                     sent = bot.send_message.await_args.kwargs
                     assert sent["chat_id"] == settings.operator_chat_id
                     assert sent["message_thread_id"] == settings.operator_thread_id
+                    assert "Приоритет: Обычный\n" in sent["text"]
                     assert reason in sent["text"] and question_text in sent["text"]
                     assert sent["reply_markup"].inline_keyboard[0][0].callback_data == f"reply:{ticket_id}"
                     assert (await db.operator_ticket(flow_pool, ticket_id)).status == "waiting_operator"
