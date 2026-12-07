@@ -25,7 +25,7 @@ WITH picked AS (
     RETURNING t.id, t.chat_id, t.attempts
 )
 SELECT c.id, c.chat_id, c.attempts,
-       question.text AS message,
+       question.text AS message, question.id AS message_id,
        COALESCE(history.messages, '[]'::jsonb) AS history
 FROM claimed AS c
 JOIN LATERAL (
@@ -38,7 +38,7 @@ LEFT JOIN LATERAL (
                      ORDER BY recent.id) AS messages
     FROM (
         SELECT m.id, m.author, left(m.text, 400) AS text FROM public.messages AS m
-        WHERE m.ticket_id = c.id AND m.id < question.id
+        WHERE m.ticket_id = c.id AND m.id <> question.id
         ORDER BY m.id DESC LIMIT 8
     ) AS recent
 ) AS history ON TRUE
@@ -64,13 +64,13 @@ def touch_ticket(conn: psycopg.Connection, ticket_id: int, worker_id: str) -> bo
     return cur.rowcount == 1
 
 
-def _enqueue(conn: psycopg.Connection, ticket_ids: list[int], action: str) -> None:
+def _enqueue(conn: psycopg.Connection, ticket_ids: list[int], action: str, message_id: int | None = None) -> None:
     if ticket_ids:
         conn.execute(
-            "INSERT INTO public.bot_outbox (ticket_id, reply_round, action) "
-            "SELECT id, reply_round, %s FROM public.tickets WHERE id = ANY(%s) "
+            "INSERT INTO public.bot_outbox (ticket_id, reply_round, action, client_message_id) "
+            "SELECT id, reply_round, %s, %s FROM public.tickets WHERE id = ANY(%s) "
             "ON CONFLICT (ticket_id, reply_round, action) DO NOTHING",
-            (action, ticket_ids),
+            (action, message_id, ticket_ids),
         )
 
 
@@ -87,6 +87,7 @@ def finish_processing(
     decision_reason: str,
     answer: str | None,
     source_ids: list[str],
+    message_id: int | None = None,
 ) -> bool:
     """Сохраняет результат обработки и ставит задачу для бота."""
     auto = decision == "auto"
@@ -121,7 +122,16 @@ def finish_processing(
     )
     saved = cur.rowcount == 1
     if saved:
-        _enqueue(conn, [ticket_id], "send_client_reply" if auto else "notify_operator")
+        _enqueue(conn, [ticket_id], "send_client_reply" if auto else "notify_operator", message_id)
+        if not auto and message_id is not None:
+            # Уточнения, пришедшие во время обработки, тоже передаём оператору.
+            conn.execute(
+                "INSERT INTO public.bot_outbox (ticket_id, reply_round, action, client_message_id) "
+                "SELECT ticket_id, NULL, 'notify_operator_followup', id FROM public.messages "
+                "WHERE ticket_id = %s AND author = 'client' AND id > %s ORDER BY id "
+                "ON CONFLICT DO NOTHING",
+                (ticket_id, message_id),
+            )
     conn.commit()
     return saved
 
@@ -188,3 +198,19 @@ def recover_stuck(
     _enqueue(conn, failed_ids, "notify_operator")
     conn.commit()
     return [r[0] for r in requeued], failed_ids
+
+
+def close_idle_llm_tickets(conn: psycopg.Connection) -> list[int]:
+    """Закрывает ожидающие LLM-тикеты и ставит уведомления в очередь."""
+    rows = conn.execute(
+        "WITH due AS ("
+        "SELECT id FROM public.tickets WHERE status = 'waiting_client' AND decision = 'auto' "
+        "AND operator_id IS NULL AND close_after <= statement_timestamp() "
+        "ORDER BY close_after, id LIMIT 100 FOR UPDATE SKIP LOCKED"
+        ") UPDATE public.tickets t SET status = 'closed', closed_at = statement_timestamp(), close_after = NULL "
+        "FROM due WHERE t.id = due.id RETURNING t.id"
+    ).fetchall()
+    closed_ids = [row[0] for row in rows]
+    _enqueue(conn, closed_ids, "notify_client_closed")
+    conn.commit()
+    return closed_ids
