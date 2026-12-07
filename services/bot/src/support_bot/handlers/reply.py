@@ -2,7 +2,7 @@
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import psycopg
 from aiogram import Bot, F, Router
@@ -10,12 +10,12 @@ from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, ForceReply, Message
+from aiogram.types import CallbackQuery, ForceReply, Message, MessageEntity
 from psycopg_pool import AsyncConnectionPool
 
 from support_bot import db, texts
 from support_bot.config import BotSettings
-from support_bot.keyboards import REPLY_CALLBACK_PREFIX, REPLY_START_PREFIX, close_keyboard
+from support_bot.keyboards import REPLY_CALLBACK_PREFIX, REPLY_START_PREFIX, close_keyboard, reply_keyboard
 
 router = Router()
 router.message.filter(F.chat.type == "private")
@@ -28,6 +28,7 @@ class ReplyCard:
     chat_id: int
     message_id: int
     text: str
+    entities: list[MessageEntity] | None = None
 
 
 # Один переход из группы в личку на оператора. После /start карточка хранится в FSM.
@@ -58,13 +59,13 @@ async def open_reply(
     ):
         await callback.answer(texts.REPLY_LINK_INVALID, show_alert=True)
         return
-    selection = ReplyCard(int(number), card.chat.id, card.message_id, card.text)
+    selection = ReplyCard(int(number), card.chat.id, card.message_id, card.text, card.entities)
     if card.chat.type == "private":
         if await state.get_state() is not None:
             await callback.answer(texts.REPLY_ALREADY_OPEN, show_alert=True)
             return
         await callback.answer()
-        await begin_reply(card, selection, operator_id, state, pool)
+        await begin_reply(card, selection, operator_id, state, bot, pool)
         return
     username = (await bot.me()).username
     if not username:
@@ -104,11 +105,12 @@ async def start_reply(
     if card is None or card.ticket_id != ticket_id:
         await message.answer(texts.REPLY_OPEN_FROM_CARD)
         return
-    await begin_reply(message, card, message.from_user.id, state, pool)
+    await begin_reply(message, card, message.from_user.id, state, bot, pool)
 
 
 async def begin_reply(
-    message: Message, card: ReplyCard, operator_id: int, state: FSMContext, pool: AsyncConnectionPool | None,
+    message: Message, card: ReplyCard, operator_id: int, state: FSMContext, bot: Bot,
+    pool: AsyncConnectionPool | None,
 ) -> None:
     if pool is None:
         await message.answer(texts.TICKET_UNAVAILABLE)
@@ -130,6 +132,20 @@ async def begin_reply(
         )
         return
 
+    active_card = card
+    if card.chat_id != operator_id:
+        assigned_text = texts.card_operator_status(card.text, message.from_user.full_name)
+        if assigned_text != card.text:
+            try:
+                await bot.edit_message_text(
+                    chat_id=card.chat_id, message_id=card.message_id, text=assigned_text,
+                    reply_markup=reply_keyboard(ticket_id), parse_mode=None,
+                )
+            except TelegramAPIError:
+                logger.exception("Не удалось показать назначение на карточке обращения %s", ticket_id)
+            else:
+                active_card = replace(card, text=assigned_text, entities=None)
+
     prompt = await message.answer(
         f"{texts.REPLY_PROMPT_PREFIX}{ticket_id}. Для отмены отправьте /cancel.",
         reply_markup=ForceReply(input_field_placeholder="Ответ клиенту"),
@@ -140,7 +156,7 @@ async def begin_reply(
         pending_cards.pop(key)
     # Запоминаем раунд, чтобы подсказка подходила только к этому этапу переписки
     await state.set_data({
-        "ticket_id": ticket_id, "reply_round": ticket.reply_round, "prompt_id": prompt.message_id, "card": card,
+        "ticket_id": ticket_id, "reply_round": ticket.reply_round, "prompt_id": prompt.message_id, "card": active_card,
     })
     await state.set_state(OperatorReply.waiting_for_text)
 
@@ -154,7 +170,9 @@ async def cancel_reply(message: Message, state: FSMContext, settings: BotSetting
     if await state.get_state() != OperatorReply.waiting_for_text.state:
         await message.answer(texts.REPLY_NOT_OPEN)
         return
+    selection = await state.get_data()
     await state.clear()
+    logger.info("Оператор %s отменил ввод ответа на тикет %s", message.from_user.id, selection.get("ticket_id"))
     await message.answer(texts.REPLY_CANCELLED)
 
 
@@ -234,17 +252,19 @@ async def send_reply(
             logger.warning("База не подтвердила ответ оператора по обращению %s, раунд %s", ticket_id, reply_round)
 
     card = selection["card"]
-    operator_name = message.from_user.full_name
-    status = f"Обработал: {operator_name}"
     warning = None if saved else texts.REPLY_SAVE_FAILED
-    if warning:
-        status += "\nОтвет отправлен, история не сохранена."
+    card_text = (
+        texts.card_operator_status(card.text, message.from_user.full_name)
+        if saved else f"{card.text}\n\nОтвет отправлен, история не сохранена."
+    )
     try:
         await bot.edit_message_text(
             chat_id=card.chat_id,
             message_id=card.message_id,
-            text=f"{card.text}\n\n{status}",
+            text=card_text,
             reply_markup=close_keyboard(ticket_id) if saved else None,
+            entities=card.entities,
+            parse_mode=None,
         )
     except TelegramAPIError:
         logger.exception("Не удалось обновить карточку обращения %s", ticket_id)

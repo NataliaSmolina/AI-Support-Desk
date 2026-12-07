@@ -32,6 +32,7 @@ async def main() -> None:
         pool = await db.open_pool(settings.database_url.get_secret_value())
 
     dispatcher = Dispatcher(settings=settings, pool=pool, events_isolation=SimpleEventIsolation())
+    dispatcher.include_router(operator.private_router)
     dispatcher.include_router(reply.router)
     dispatcher.include_router(client.router)
     dispatcher.include_router(operator.router)

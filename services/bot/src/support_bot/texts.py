@@ -32,6 +32,11 @@ ATTACHMENT_IGNORED = "⚠️ Вложение (фото или файл) не о
 
 BUTTON_REPLY = "Ответить"
 BUTTON_CLOSE = "Закрыть тикет"
+MY_TICKETS = "Ваши активные обращения"
+NO_OPERATOR_TICKETS = "У вас нет активных обращений."
+CANNOT_OPEN_OPERATOR_TICKET = "Обращение уже закрыто или недоступно."
+OPERATOR_ASSIGNED_PREFIX = "Взял: "
+OPERATOR_REPLIED_PREFIX = "Взял и обработал: "
 CLOSE_TICKET_UNAVAILABLE = "Закрыть открытое обращение может только назначенный оператор."
 TICKET_CLOSED = "Обращение закрыто."
 
@@ -52,7 +57,26 @@ def card(
     reason = reason or "Требуется ответ оператора"
     priority_name = PRIORITY_NAMES.get(priority or "", "Не определен")
     heading = "Уточнение клиента" if followup else "Вопрос клиента"
-    return f"Обращение #{ticket_id}\nПриоритет: {priority_name}\n{reason}\n\n{heading}:\n{question[:1800]}"
+    return f"Обращение #{ticket_id}\nПриоритет: {priority_name}\nПричина: {reason}\n\n{heading}:\n{question[:1800]}"
+
+
+def card_operator_status(card_text: str, operator_name: str, *, closed: bool = False) -> str:
+    """Обновляет строку оператора на карточке."""
+    name = " ".join(operator_name.split())
+    prefix = OPERATOR_REPLIED_PREFIX if closed else OPERATOR_ASSIGNED_PREFIX
+    status_prefixes = (OPERATOR_ASSIGNED_PREFIX, OPERATOR_REPLIED_PREFIX, "Обработал: ")
+    title, _, body = card_text.partition("\n")
+    if body.startswith(status_prefixes):
+        # У старых карточек строка назначения стояла сразу под номером
+        _, _, body = body.partition("\n")
+        card_text = f"{title}\n{body}"
+    content, separator, last_block = card_text.rpartition("\n\n")
+    if separator and "\n" not in last_block and last_block.startswith(status_prefixes):
+        card_text = content
+    status = f"{prefix}{name}"
+    if closed:
+        status = f"{TICKET_CLOSED}\n{status}"
+    return f"{card_text.rstrip()}\n\n{status}"
 
 
 # Всплывающие окна у оператора после нажатия кнопки
