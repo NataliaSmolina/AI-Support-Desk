@@ -12,7 +12,7 @@ from ai_clients.llm import (
 )
 from support_worker.config import Settings
 from support_worker.main import backoff_s, handle_ticket
-from support_worker.tickets import claim_ticket, finish_processing, recover_stuck
+from support_worker.tickets import claim_ticket, close_idle_llm_tickets, finish_processing, recover_stuck
 
 TEST_DSN = os.environ.get("TEST_DATABASE_URL")
 pytestmark = [
@@ -301,19 +301,61 @@ def accept_message(conn, update_id, text):
     return result
 
 
-async def test_each_llm_question_creates_own_ticket_and_closes_on_delivery(conn):
-    for update_id in range(1, 5):
-        question = f"Вопрос {update_id}"
-        tid, outcome = accept_message(conn, update_id, question)
-        assert (tid, outcome) == (update_id, "created")
+async def test_llm_conversation_closes_after_last_delivered_answer(conn):
+    tid, outcome = accept_message(conn, 1, "Как вернуть заказ?")
+    assert outcome == "created"
+    for update_id in range(1, 3):
         rag = FakeRag()
         assert await run_once(conn, FakeClassifier(), rag) == "done"
-        assert rag.question == question
         assert state(conn, tid)[0] == "ready"
+        assert close_idle_llm_tickets(conn) == []
         confirm_auto(conn, tid)
         assert conn.execute(
-            "SELECT status, closed_at IS NOT NULL, close_after FROM public.tickets WHERE id = %s", (tid,),
-        ).fetchone() == ("closed", True, None)
+            "SELECT t.status, t.close_after - o.sent_at = interval '1 hour' FROM public.tickets t "
+            "JOIN public.bot_outbox o ON o.ticket_id=t.id AND o.reply_round=t.reply_round WHERE t.id=%s", (tid,),
+        ).fetchone() == ("waiting_client", True)
+        if update_id == 1:
+            assert accept_message(conn, 2, "А если вскрыл упаковку?") == (tid, "continued")
+        else:
+            assert "Как вернуть заказ?" in rag.question
+            assert rag.question.endswith("А если вскрыл упаковку?")
+
+    assert close_idle_llm_tickets(conn) == []
+    conn.execute("UPDATE public.tickets SET close_after = NOW() - interval '1 second' WHERE id = %s", (tid,))
+    assert accept_message(conn, 3, "Новый вопрос") == (tid + 1, "created")
+    assert close_idle_llm_tickets(conn) == [tid]
+    assert close_idle_llm_tickets(conn) == []
+    assert state(conn, tid)[0] == "closed"
+    assert outbox(conn) == [(tid, "send_client_reply", "sent")] * 2 + [(tid, "notify_client_closed", "pending")]
+
+
+async def test_followup_received_before_delivery_returns_same_ticket_to_worker(conn):
+    tid, _ = accept_message(conn, 1, "Первый вопрос")
+    assert await run_once(conn, FakeClassifier()) == "done"
+    assert accept_message(conn, 2, "Уточнение до доставки") == (tid, "continued")
+    assert conn.execute("SELECT client_message_id FROM public.bot_outbox WHERE ticket_id = %s", (tid,)).fetchone() == (1,)
+    confirm_auto(conn, tid)
+    ticket = claim_ticket(conn, "w1")
+    assert ticket["id"] == tid and ticket["message"] == "Уточнение до доставки"
+    assert any(message["author"] == "bot" for message in ticket["history"])
+
+
+async def test_llm_ticket_passed_to_operator_loses_idle_deadline(conn):
+    tid, _ = accept_message(conn, 1, "Как вернуть заказ?")
+    assert await run_once(conn, FakeClassifier()) == "done"
+    confirm_auto(conn, tid)
+    assert accept_message(conn, 2, "Позовите оператора") == (tid, "continued")
+    classifier = FakeClassifier(result=OK.model_copy(update={"wants_human": True}))
+    assert await run_once(conn, classifier) == "done"
+    assert conn.execute("SELECT public.claim_operator_ticket(%s, 7)", (tid,)).fetchone()[0]
+    assert conn.execute("SELECT public.confirm_operator_reply(%s, 2, 7, 'Ответ')", (tid,)).fetchone()[0]
+    assert conn.execute(
+        "SELECT status, close_after FROM public.tickets WHERE id = %s", (tid,),
+    ).fetchone() == ("waiting_client", None)
+    assert close_idle_llm_tickets(conn) == []
+    assert not conn.execute("SELECT public.close_operator_ticket(%s, 8)", (tid,)).fetchone()[0]
+    assert conn.execute("SELECT public.close_operator_ticket(%s, 7)", (tid,)).fetchone()[0]
+    assert accept_message(conn, 3, "Новый вопрос") == (tid + 1, "created")
 
 
 async def test_operator_ticket_collects_messages_before_and_after_assignment(conn):
@@ -334,12 +376,13 @@ async def test_operator_ticket_collects_messages_before_and_after_assignment(con
     ).fetchone() == ("operator_processing", 7, 2, None)
     assert conn.execute(
         "SELECT m.text, m.telegram_message_id FROM public.bot_outbox o "
-        "JOIN public.messages m ON m.id = o.client_message_id WHERE o.ticket_id = %s ORDER BY o.id", (tid,),
+        "JOIN public.messages m ON m.id = o.client_message_id "
+        "WHERE o.ticket_id = %s AND o.action = 'notify_operator_followup' ORDER BY o.id", (tid,),
     ).fetchall() == [("До назначения", 106), ("Пока оператор пишет", 107), ("После ответа", 108)]
     assert conn.execute("SELECT count(*) FROM public.tickets").fetchone()[0] == 1
 
 
-def test_parallel_client_messages_without_operator_open_separate_tickets(conn):
+def test_parallel_client_messages_share_llm_ticket(conn):
     ready = Barrier(2, timeout=20)
 
     def accept(update_id):
@@ -349,7 +392,7 @@ def test_parallel_client_messages_without_operator_open_separate_tickets(conn):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         replies = list(pool.map(accept, [1, 2]))
-    assert sorted(replies) == [(1, "created"), (2, "created")]
+    assert sorted(replies) == [(1, "continued"), (1, "created")]
     assert conn.execute("SELECT count(*) FROM public.messages").fetchone()[0] == 2
 
 
@@ -362,6 +405,7 @@ def test_operator_ticket_waits_for_manual_close(conn):
     assert conn.execute(
         "SELECT status, closed_at, close_after FROM public.tickets WHERE id = %s", (tid,),
     ).fetchone() == ("waiting_client", None, None)
+    assert close_idle_llm_tickets(conn) == []
     assert not conn.execute("SELECT public.close_operator_ticket(%s, 8)", (tid,)).fetchone()[0]
     assert accept_message(conn, 12, "Уточнение") == (tid, "continued")
     assert conn.execute("SELECT public.close_operator_ticket(%s, 7)", (tid,)).fetchone()[0]
@@ -392,6 +436,29 @@ def test_operator_limit_and_manual_close(conn):
     assert outbox(conn) == [(first, "notify_operator", "failed")]
     assert conn.execute("SELECT public.claim_operator_ticket(%s, 7)", (third,)).fetchone()[0]
     assert conn.execute("SELECT public.close_operator_ticket(%s, 7)", (second,)).fetchone()[0]
+
+
+@pytest.mark.parametrize("status", ["operator_processing", "waiting_client"])
+def test_operator_can_release_owned_ticket_once(conn, status):
+    tid = add_ticket(conn, status=status, operator_id=7, decision="escalate")
+    add_ticket(conn, status="operator_processing", operator_id=7, decision="escalate")
+    other = add_ticket(conn, status="waiting_operator", decision="escalate")
+    conn.execute("UPDATE public.tickets SET chat_id = id + 100 WHERE id <> %s", (tid,))
+    conn.execute("INSERT INTO public.bot_outbox (ticket_id, action) VALUES (%s, 'notify_operator')", (tid,))
+
+    assert not conn.execute("SELECT public.claim_operator_ticket(%s, 7)", (other,)).fetchone()[0]
+    assert not conn.execute("SELECT public.release_operator_ticket(%s, 8, 1)", (tid,)).fetchone()[0]
+    assert conn.execute("SELECT public.release_operator_ticket(%s, 7, 1)", (tid,)).fetchone()[0]
+    assert not conn.execute("SELECT public.release_operator_ticket(%s, 7, 1)", (tid,)).fetchone()[0]
+    assert conn.execute(
+        "SELECT status, operator_id, reply_round, close_after FROM public.tickets WHERE id = %s", (tid,),
+    ).fetchone() == ("waiting_operator", None, 2, None)
+    assert outbox(conn) == [(tid, "notify_operator", "failed"), (tid, "notify_operator", "pending")]
+    assert accept_message(conn, 1, "Новое уточнение") == (tid, "continued")
+    assert conn.execute("SELECT public.claim_operator_ticket(%s, 7)", (other,)).fetchone()[0]
+    assert conn.execute("SELECT public.claim_operator_ticket(%s, 8)", (tid,)).fetchone()[0]
+    assert not conn.execute("SELECT public.confirm_operator_reply(%s, 1, 7, 'Ответ')", (tid,)).fetchone()[0]
+    assert conn.execute("SELECT public.confirm_operator_reply(%s, 2, 8, 'Ответ')", (tid,)).fetchone()[0]
 
 
 def test_parallel_operator_claims_share_last_slot(conn):
