@@ -18,6 +18,7 @@ from .config import Settings
 from .decision import Decision, Verdict, classification_escalation, decide
 from .tickets import (
     claim_ticket,
+    close_idle_llm_tickets,
     finish_processing,
     mark_failed,
     recover_stuck,
@@ -130,6 +131,7 @@ async def handle_ticket(conn, ticket, worker_id, settings, classifier, rag):
             decision_reason=verdict.reason,
             answer=answer,
             source_ids=source_ids,
+            message_id=ticket.get("message_id"),
         )
 
         if not saved:
@@ -206,6 +208,9 @@ async def run(settings: Settings) -> None:
             with psycopg.connect(settings.dsn) as conn:
                 while True:
                     if time.monotonic() >= next_recover:
+                        closed = close_idle_llm_tickets(conn)
+                        if closed:
+                            log.info("закрыты по таймауту LLM-тикеты: %s", closed)
                         requeued, failed = recover_stuck(
                             conn, settings.max_attempts, settings.lock_timeout_s
                         )
