@@ -1,4 +1,4 @@
-"""Отправка ответов и карточек из очереди Worker в Telegram."""
+"""Отправка ответов, карточек и уведомлений из очереди Worker в Telegram."""
 
 import asyncio
 import logging
@@ -132,6 +132,9 @@ def _delivery_error(task: OutboxTask, settings: BotSettings) -> str | None:
     if task.action == 'send_client_reply':
         if task.ticket_status != 'ready' or task.decision != 'auto' or not (task.answer or '').strip():
             return "автоответ для этого обращения недоступен"
+    elif task.action == 'notify_client_closed':
+        if task.ticket_status != 'closed':
+            return "обращение еще не закрыто"
     elif task.action == 'notify_operator' or followup:
         available_statuses = {'waiting_operator', 'operator_processing'}
         if followup:
@@ -164,6 +167,8 @@ async def process_next(bot: Bot, pool: AsyncConnectionPool, settings: BotSetting
             if task.question_message_id is not None:
                 reply = ReplyParameters(message_id=task.question_message_id, allow_sending_without_reply=True)
             receipt = await bot.send_message(chat_id=task.chat_id, text=task.answer, reply_parameters=reply)
+        elif task.action == 'notify_client_closed':
+            receipt = await bot.send_message(chat_id=task.chat_id, text=texts.closed_notice(task.ticket_id))
         else:
             receipt = await bot.send_message(
                 chat_id=task.operator_id if task.operator_id is not None else settings.operator_chat_id,

@@ -22,7 +22,7 @@ from support_bot.handlers.client import question
 from support_bot.handlers.reply import ReplyCard, pending_cards, send_reply, start_reply
 from support_worker.config import Settings as WorkerSettings
 from support_worker.main import handle_ticket
-from support_worker.tickets import claim_ticket
+from support_worker.tickets import claim_ticket, close_idle_llm_tickets
 
 pytestmark = pytest.mark.integration
 MIGRATIONS = Path(__file__).resolve().parents[3] / "infra" / "postgres" / "migrations"
@@ -89,8 +89,8 @@ async def seed_ticket(conn, *, action="send_client_reply"):
 
 
 @pytest.mark.parametrize(("action", "recipient", "status", "history"), [
-    # Автоответ записывается от имени бота и закрывает тикет
-    ("send_client_reply", 123, "closed", [("client", "Где мой заказ?"), ("bot", "Заказ в пути.")]),
+    # Автоответ записывается от имени бота, тикет ждет уточнения
+    ("send_client_reply", 123, "waiting_client", [("client", "Где мой заказ?"), ("bot", "Заказ в пути.")]),
     # Карточка уходит в группу. В истории пока есть только вопрос, тикет ждет оператора
     ("notify_operator", -100222, "waiting_operator", [("client", "Где мой заказ?")]),
 ])
@@ -105,15 +105,41 @@ async def test_successful_delivery_saves_receipt_once(pool, bot, settings, actio
     bot.send_message.assert_awaited_once()
     cursor = await pool.conn.execute(
         "SELECT o.status, o.attempts, o.telegram_chat_id, o.telegram_message_id, "
-        "o.sent_at IS NOT NULL, o.locked_at IS NULL, t.status, t.closed_at IS NOT NULL "
+        "o.sent_at IS NOT NULL, o.locked_at IS NULL, t.status, t.close_after IS NOT NULL "
         "FROM public.bot_outbox AS o JOIN public.tickets AS t ON t.id = o.ticket_id WHERE o.id = %s",
         (outbox_id,),
     )
-    assert await cursor.fetchone() == ("sent", 1, recipient, 42, True, True, status, status == "closed")
+    assert await cursor.fetchone() == ("sent", 1, recipient, 42, True, True, status, status == "waiting_client")
     cursor = await pool.conn.execute(
         "SELECT author, text FROM public.messages WHERE ticket_id = %s ORDER BY id", (ticket_id,),
     )
     assert await cursor.fetchall() == history
+
+
+async def test_released_ticket_is_sent_to_the_group_and_can_be_reassigned(pool, bot, settings):
+    # После освобождения бот снова публикует тот же тикет, а старый раунд уже недействителен
+    ticket_id, _ = await seed_ticket(pool.conn, action="notify_operator")
+    bot.send_message.return_value.chat.id = settings.operator_chat_id
+    assert await outbox.process_next(bot, pool, settings)
+    assert await db.claim_operator_ticket(pool, ticket_id, 802) == db.OperatorTicket(123, 1, "operator_processing", 802)
+
+    assert not await db.release_operator_ticket(pool, ticket_id, 803, 1)
+    assert await db.release_operator_ticket(pool, ticket_id, 802, 1)
+    assert not await db.release_operator_ticket(pool, ticket_id, 802, 1)
+    assert await db.operator_tickets(pool, 802) == []
+    assert await db.group_card_message_id(pool, ticket_id, settings.operator_chat_id, 1) == 42
+
+    bot.send_message.return_value.message_id = 43
+    assert await outbox.process_next(bot, pool, settings)
+    sent = bot.send_message.await_args.kwargs
+    assert sent["chat_id"] == settings.operator_chat_id
+    assert f"Обращение #{ticket_id}\n" in sent["text"]
+    assert sent["reply_markup"].inline_keyboard[0][0].text == "Взять тикет"
+    assert await db.claim_operator_ticket(pool, ticket_id, 803) == db.OperatorTicket(123, 2, "operator_processing", 803)
+    assert await db.group_card_message_id(pool, ticket_id, settings.operator_chat_id, 1) == 42
+    _, history = await db.ticket_details(pool, ticket_id)
+    assert [message["text"] for message in history] == ["Где мой заказ?"]
+    assert not await outbox.process_next(bot, pool, settings)
 
 
 async def test_operator_conversation_delivers_each_followup_until_closed(pool, bot, settings):
@@ -260,6 +286,10 @@ async def test_worker_result_is_delivered_for_new_telegram_question(
         async with flow_pool.connection() as guard:
             # Захват с SKIP LOCKED пропустит чужие записи тестовой базы
             await guard.execute("SELECT id FROM public.tickets WHERE status = 'new' FOR UPDATE")
+            await guard.execute(
+                "SELECT id FROM public.tickets WHERE status = 'waiting_client' "
+                "AND decision = 'auto' AND operator_id IS NULL FOR UPDATE",
+            )
             await guard.execute("SELECT id FROM public.bot_outbox WHERE status = 'pending' FOR UPDATE")
             try:
                 await question(client_message, pool=flow_pool, event_update=SimpleNamespace(update_id=update_id))
@@ -325,10 +355,32 @@ async def test_worker_result_is_delivered_for_new_telegram_question(
                     )
                     assert await cur.fetchall() == [(action, "sent", recipient)]
                 details, history = await db.ticket_details(flow_pool, ticket_id)
-                assert details["status"] == ("closed" if has_answer else "waiting_client")
+                assert details["status"] == "waiting_client"
                 assert [(message["author"], message["text"]) for message in history] == [
                     ("client", question_text), (author, answer),
                 ]
+                if has_answer:
+                    # Имитируем истечение часа и проверяем доставку задачи, которую создал Worker
+                    with psycopg.connect(test_dsn, connect_timeout=5) as worker_conn:
+                        worker_conn.execute(
+                            "UPDATE public.tickets SET close_after = clock_timestamp() - interval '1 second' "
+                            "WHERE id = %s",
+                            (ticket_id,),
+                        )
+                        assert close_idle_llm_tickets(worker_conn) == [ticket_id]
+
+                    bot.send_message.reset_mock()
+                    assert await outbox.process_next(bot, flow_pool, settings)
+                    assert not await outbox.process_next(bot, flow_pool, settings)
+                    bot.send_message.assert_awaited_once_with(chat_id=chat_id, text=texts.closed_notice(ticket_id))
+                    async with flow_pool.connection() as conn:
+                        cur = await conn.execute(
+                            "SELECT t.status, o.status, o.telegram_chat_id, o.telegram_message_id, o.sent_at IS NOT NULL "
+                            "FROM public.tickets t JOIN public.bot_outbox o ON o.ticket_id = t.id "
+                            "WHERE t.id = %s AND o.action = 'notify_client_closed'",
+                            (ticket_id,),
+                        )
+                        assert await cur.fetchone() == ("closed", "sent", chat_id, 42, True)
             finally:
                 # Убираем только данные обращения из этого прогона
                 async with flow_pool.connection() as conn:
