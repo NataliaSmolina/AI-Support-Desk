@@ -104,8 +104,7 @@ async def test_operator_card_uses_configured_topic_and_latest_question(
     kwargs = bot.send_message.await_args.kwargs
     assert kwargs["chat_id"] == settings.operator_chat_id
     assert kwargs["message_thread_id"] == settings.operator_thread_id
-    assert f"Приоритет: {label}\n" in kwargs["text"]
-    assert "Не найдены источники" in kwargs["text"]
+    assert f"Приоритет: {label}\nПричина: Не найдены источники\n" in kwargs["text"]
     assert "Последнее уточнение" in kwargs["text"]
     assert kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "reply:15"
     store.finish.assert_awaited_once_with(store.pool, task, "sent", receipt=receipt)
@@ -149,6 +148,8 @@ async def test_telegram_rate_limit_reschedules_task(bot, store, settings, task):
     ({"answer": " "}, -100222, "автоответ для этого обращения недоступен"),
     # Тикет закрыт. Готовый текст уже нельзя отправлять автоматически
     ({"ticket_status": "closed"}, -100222, "автоответ для этого обращения недоступен"),
+    # Уведомление о закрытии нельзя отправить, пока обращение еще открыто
+    ({"action": "notify_client_closed", "ticket_status": "waiting_client"}, -100222, "обращение еще не закрыто"),
     # Для карточки оператора отсутствует чат назначения
     ({"action": "notify_operator", "ticket_status": "waiting_operator"}, None, "не настроен чат операторов"),
     # Закрытое обращение нельзя заново передавать оператору этой задачей

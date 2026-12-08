@@ -2,7 +2,7 @@
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import psycopg
 from aiogram import Bot, F, Router
@@ -10,12 +10,12 @@ from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, ForceReply, Message
+from aiogram.types import CallbackQuery, ForceReply, Message, MessageEntity
 from psycopg_pool import AsyncConnectionPool
 
 from support_bot import db, texts
 from support_bot.config import BotSettings
-from support_bot.keyboards import REPLY_CALLBACK_PREFIX, REPLY_START_PREFIX, close_keyboard
+from support_bot.keyboards import REPLY_CALLBACK_PREFIX, REPLY_START_PREFIX, close_keyboard, reply_keyboard
 
 router = Router()
 router.message.filter(F.chat.type == "private")
@@ -28,6 +28,7 @@ class ReplyCard:
     chat_id: int
     message_id: int
     text: str
+    entities: list[MessageEntity] | None = None
 
 
 # Один переход из группы в личку на оператора. После /start карточка хранится в FSM.
@@ -58,13 +59,13 @@ async def open_reply(
     ):
         await callback.answer(texts.REPLY_LINK_INVALID, show_alert=True)
         return
-    selection = ReplyCard(int(number), card.chat.id, card.message_id, card.text)
+    selection = ReplyCard(int(number), card.chat.id, card.message_id, card.text, card.entities)
     if card.chat.type == "private":
         if await state.get_state() is not None:
             await callback.answer(texts.REPLY_ALREADY_OPEN, show_alert=True)
             return
         await callback.answer()
-        await begin_reply(card, selection, operator_id, state, pool)
+        await begin_reply(card, selection, operator_id, state, bot, pool)
         return
     username = (await bot.me()).username
     if not username:
@@ -104,19 +105,23 @@ async def start_reply(
     if card is None or card.ticket_id != ticket_id:
         await message.answer(texts.REPLY_OPEN_FROM_CARD)
         return
-    await begin_reply(message, card, message.from_user.id, state, pool)
+    await begin_reply(message, card, message.from_user.id, state, bot, pool)
 
 
 async def begin_reply(
-    message: Message, card: ReplyCard, operator_id: int, state: FSMContext, pool: AsyncConnectionPool | None,
+    message: Message, card: ReplyCard, operator_id: int, state: FSMContext, bot: Bot,
+    pool: AsyncConnectionPool | None,
 ) -> None:
     if pool is None:
         await message.answer(texts.TICKET_UNAVAILABLE)
         return
     ticket_id = card.ticket_id
     try:
-        # Закрепляем тикет, когда оператор открывает ввод в личке
-        ticket = await db.claim_operator_ticket(pool, ticket_id, operator_id)
+        if card.chat_id == operator_id:
+            # Старая личная карточка не должна заново назначать свободный тикет
+            ticket = await db.operator_ticket(pool, ticket_id)
+        else:
+            ticket = await db.claim_operator_ticket(pool, ticket_id, operator_id)
     except psycopg.Error:
         logger.exception("Не удалось взять обращение %s", ticket_id)
         await message.answer(texts.TICKET_UNAVAILABLE)
@@ -130,6 +135,20 @@ async def begin_reply(
         )
         return
 
+    active_card = card
+    if card.chat_id != operator_id:
+        assigned_text = texts.card_operator_status(card.text, message.from_user.full_name)
+        if assigned_text != card.text:
+            try:
+                await bot.edit_message_text(
+                    chat_id=card.chat_id, message_id=card.message_id, text=assigned_text,
+                    reply_markup=reply_keyboard(ticket_id), parse_mode=None,
+                )
+            except TelegramAPIError:
+                logger.exception("Не удалось показать назначение на карточке обращения %s", ticket_id)
+            else:
+                active_card = replace(card, text=assigned_text, entities=None)
+
     prompt = await message.answer(
         f"{texts.REPLY_PROMPT_PREFIX}{ticket_id}. Для отмены отправьте /cancel.",
         reply_markup=ForceReply(input_field_placeholder="Ответ клиенту"),
@@ -140,22 +159,69 @@ async def begin_reply(
         pending_cards.pop(key)
     # Запоминаем раунд, чтобы подсказка подходила только к этому этапу переписки
     await state.set_data({
-        "ticket_id": ticket_id, "reply_round": ticket.reply_round, "prompt_id": prompt.message_id, "card": card,
+        "ticket_id": ticket_id, "reply_round": ticket.reply_round, "prompt_id": prompt.message_id, "card": active_card,
     })
     await state.set_state(OperatorReply.waiting_for_text)
 
 
 @router.message(Command("cancel"))
-async def cancel_reply(message: Message, state: FSMContext, settings: BotSettings) -> None:
+async def cancel_reply(
+    message: Message, state: FSMContext, settings: BotSettings, bot: Bot,
+    pool: AsyncConnectionPool | None = None,
+) -> None:
     if not is_operator(message, settings):
         await message.answer(texts.NOT_OPERATOR)
         return
-    pending_cards.pop((state.key.bot_id, message.from_user.id), None)
+    operator_id = message.from_user.id
+    pending_cards.pop((state.key.bot_id, operator_id), None)
     if await state.get_state() != OperatorReply.waiting_for_text.state:
         await message.answer(texts.REPLY_NOT_OPEN)
         return
+    if pool is None:
+        await message.answer(texts.TICKET_UNAVAILABLE)
+        return
+    selection = await state.get_data()
+    ticket_id, reply_round = selection["ticket_id"], selection["reply_round"]
+    try:
+        released = await db.release_operator_ticket(pool, ticket_id, operator_id, reply_round)
+    except psycopg.Error:
+        logger.exception("Не удалось вернуть обращение %s в очередь", ticket_id)
+        await message.answer(texts.TICKET_UNAVAILABLE)
+        return
     await state.clear()
+    if not released:
+        await message.answer(texts.RELEASE_TICKET_UNAVAILABLE)
+        return
+    logger.info("Оператор %s вернул тикет %s в очередь, раунд %s", operator_id, ticket_id, reply_round)
+    await mark_released_cards(bot, pool, selection["card"], settings.operator_chat_id, reply_round)
     await message.answer(texts.REPLY_CANCELLED)
+
+
+async def mark_released_cards(
+    bot: Bot, pool: AsyncConnectionPool, card: ReplyCard, group_id: int | None, reply_round: int,
+) -> None:
+    """Помечает старые карточки после того, как база поставила новую в очередь."""
+    cards = [card]
+    if group_id is not None and card.chat_id != group_id:
+        try:
+            message_id = await db.group_card_message_id(pool, card.ticket_id, group_id, reply_round)
+        except psycopg.Error:
+            logger.exception("Не удалось найти карточку в группе по обращению %s", card.ticket_id)
+        else:
+            if message_id is not None:
+                # Из личного чата доступен ID карточки в группе, ее старого текста нет
+                cards.append(ReplyCard(card.ticket_id, group_id, message_id, f"Обращение #{card.ticket_id}"))
+
+    for previous in cards:
+        try:
+            text = texts.card_without_operator_status(previous.text)
+            await bot.edit_message_text(
+                chat_id=previous.chat_id, message_id=previous.message_id,
+                text=f"{text}\n\n{texts.TICKET_RETURNED_TO_QUEUE}",
+                entities=previous.entities, reply_markup=None, parse_mode=None,
+            )
+        except TelegramAPIError:
+            logger.exception("Не удалось пометить карточку обращением в очереди %s", card.ticket_id)
 
 
 def is_reply_to_prompt(message: Message, bot: Bot) -> bool:
@@ -234,17 +300,19 @@ async def send_reply(
             logger.warning("База не подтвердила ответ оператора по обращению %s, раунд %s", ticket_id, reply_round)
 
     card = selection["card"]
-    operator_name = message.from_user.full_name
-    status = f"Обработал: {operator_name}"
     warning = None if saved else texts.REPLY_SAVE_FAILED
-    if warning:
-        status += "\nОтвет отправлен, история не сохранена."
+    card_text = (
+        texts.card_operator_status(card.text, message.from_user.full_name)
+        if saved else f"{card.text}\n\nОтвет отправлен, история не сохранена."
+    )
     try:
         await bot.edit_message_text(
             chat_id=card.chat_id,
             message_id=card.message_id,
-            text=f"{card.text}\n\n{status}",
+            text=card_text,
             reply_markup=close_keyboard(ticket_id) if saved else None,
+            entities=card.entities,
+            parse_mode=None,
         )
     except TelegramAPIError:
         logger.exception("Не удалось обновить карточку обращения %s", ticket_id)

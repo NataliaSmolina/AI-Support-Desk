@@ -1,11 +1,15 @@
 """Обращения и история сообщений в PostgreSQL."""
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime
 
 from psycopg import AsyncConnection
 from psycopg.rows import class_row, dict_row
 from psycopg_pool import AsyncConnectionPool
+
+ACTIVE_OPERATOR_STATUSES = ("operator_processing", "waiting_client")
+logger = logging.getLogger(__name__)
 
 
 async def open_pool(database_url: str) -> AsyncConnectionPool:
@@ -35,6 +39,16 @@ async def client_tickets(pool: AsyncConnectionPool, chat_id: int, limit: int = 5
         cur = await conn.execute(
             "SELECT id, status, created_at FROM tickets WHERE chat_id = %s ORDER BY id DESC LIMIT %s",
             (chat_id, limit),
+        )
+        return await cur.fetchall()
+
+
+async def operator_tickets(pool: AsyncConnectionPool, operator_id: int) -> list[tuple[int, str]]:
+    """Возвращает только активные обращения назначенного оператора."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT id, status FROM public.tickets WHERE operator_id = %s AND status = ANY(%s) ORDER BY id DESC",
+            (operator_id, list(ACTIVE_OPERATOR_STATUSES)),
         )
         return await cur.fetchall()
 
@@ -71,19 +85,52 @@ async def claim_operator_ticket(
     """Пробует назначить оператора и возвращает фактическое состояние тикета."""
     async with pool.connection() as conn:
         # SQL назначает свободный тикет, а чтение показывает владельца и при повторном открытии
-        await conn.execute("SELECT public.claim_operator_ticket(%s, %s)", (ticket_id, operator_id))
-        return await _operator_ticket(conn, ticket_id)
+        cur = await conn.execute("SELECT public.claim_operator_ticket(%s, %s)", (ticket_id, operator_id))
+        (claimed,) = await cur.fetchone()
+        ticket = await _operator_ticket(conn, ticket_id)
+    if claimed:
+        logger.info("Тикет %s назначен оператору %s", ticket_id, operator_id)
+    return ticket
 
 
-async def ticket_details(pool: AsyncConnectionPool, ticket_id: int) -> tuple[dict, list[dict]] | None:
+async def release_operator_ticket(pool: AsyncConnectionPool, ticket_id: int, operator_id: int, reply_round: int) -> bool:
+    """Возвращает назначенный тикет в очередь операторов."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT public.release_operator_ticket(%s, %s, %s)", (ticket_id, operator_id, reply_round),
+        )
+        (released,) = await cur.fetchone()
+        return released
+
+
+async def group_card_message_id(
+    pool: AsyncConnectionPool, ticket_id: int, group_id: int, reply_round: int,
+) -> int | None:
+    """Возвращает ID карточки в группе до освобождения тикета."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT telegram_message_id FROM public.bot_outbox "
+            "WHERE ticket_id = %s AND telegram_chat_id = %s AND reply_round <= %s "
+            "AND action = 'notify_operator' AND status = 'sent' AND telegram_message_id IS NOT NULL "
+            "ORDER BY reply_round DESC, id DESC LIMIT 1",
+            (ticket_id, group_id, reply_round),
+        )
+        row = await cur.fetchone()
+        return row[0] if row is not None else None
+
+
+async def ticket_details(
+    pool: AsyncConnectionPool, ticket_id: int, *, operator_id: int | None = None,
+) -> tuple[dict, list[dict]] | None:
     """Обращение, результат Worker и пять последних сообщений для оператора."""
     async with pool.connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 "SELECT id, status, category, priority, sentiment, wants_human, "
                 "decision, decision_reason, answer, operator_id "
-                "FROM public.tickets WHERE id = %s",
-                (ticket_id,),
+                "FROM public.tickets WHERE id = %s AND "
+                "(%s::bigint IS NULL OR (operator_id = %s AND status = ANY(%s)))",
+                (ticket_id, operator_id, operator_id, list(ACTIVE_OPERATOR_STATUSES)),
             )
             ticket = await cur.fetchone()
             if ticket is None:

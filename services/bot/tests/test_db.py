@@ -85,7 +85,28 @@ async def test_operator_ticket_returns_delivery_target(pool):
     assert await db.operator_ticket(pool, -1) is None
 
 
-async def test_operator_claim_and_confirmation_update_ticket(pool):
+async def test_operator_list_and_details_include_only_own_active_tickets(pool):
+    # В личном списке есть только свои открытые тикеты, старые кнопки историю не открывают
+    open_id, waiting_id, closed_id, other_id = [
+        (await db.accept_client_message(pool, UPDATE_ID + index, index, "Где мой заказ?"))[0]
+        for index in range(1, 5)
+    ]
+    for ticket_id, status, owner in (
+        (open_id, "operator_processing", 123), (waiting_id, "waiting_client", 123),
+        (closed_id, "closed", 123), (other_id, "operator_processing", 456),
+    ):
+        await pool.conn.execute(
+            "UPDATE tickets SET status = %s, operator_id = %s WHERE id = %s", (status, owner, ticket_id),
+        )
+
+    assert await db.operator_tickets(pool, 123) == [(waiting_id, "waiting_client"), (open_id, "operator_processing")]
+    details, messages = await db.ticket_details(pool, open_id, operator_id=123)
+    assert details["id"] == open_id and messages[0]["text"] == "Где мой заказ?"
+    assert await db.ticket_details(pool, other_id, operator_id=123) is None
+    assert await db.ticket_details(pool, closed_id, operator_id=123) is None
+
+
+async def test_operator_claim_and_confirmation_update_ticket(pool, caplog):
     # Назначение остается за первым оператором, а подтверждение меняет статус и историю
     question = "Где мой заказ?"
     reply = "Заказ '123' в пути."
@@ -93,9 +114,11 @@ async def test_operator_claim_and_confirmation_update_ticket(pool):
     await pool.conn.execute("UPDATE tickets SET status = 'waiting_operator' WHERE id = %s", (ticket_id,))
 
     claimed = db.OperatorTicket(111, 1, "operator_processing", 123)
-    assert await db.claim_operator_ticket(pool, ticket_id, 123) == claimed
-    assert await db.claim_operator_ticket(pool, ticket_id, 456) == claimed
-    assert await db.claim_operator_ticket(pool, ticket_id, 123) == claimed
+    with caplog.at_level("INFO", logger="support_bot.db"):
+        assert await db.claim_operator_ticket(pool, ticket_id, 123) == claimed
+        assert await db.claim_operator_ticket(pool, ticket_id, 456) == claimed
+        assert await db.claim_operator_ticket(pool, ticket_id, 123) == claimed
+    assert caplog.messages.count(f"Тикет {ticket_id} назначен оператору 123") == 1
 
     assert not await db.confirm_operator_reply(pool, ticket_id, 1, 456, reply)
     assert not await db.confirm_operator_reply(pool, ticket_id, 2, 123, reply)

@@ -6,12 +6,16 @@ import pytest
 from aiogram import Dispatcher
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.filters import CommandObject
-from aiogram.methods import SendMessage
+from aiogram.methods import EditMessageText, SendMessage
 from aiogram.types import Message, Update
 
 from support_bot import db, texts
-from support_bot.handlers.operator import GROUP_CHAT, chat_id, close_ticket, router, ticket_command
-from support_bot.handlers.reply import OperatorReply, ReplyCard, pending_cards, router as reply_router, send_reply, start_reply
+from support_bot.handlers.operator import (
+    GROUP_CHAT, chat_id, close_ticket, open_my_ticket, private_router, router, ticket_command,
+)
+from support_bot.handlers.reply import (
+    OperatorReply, ReplyCard, begin_reply, cancel_reply, pending_cards, router as reply_router, send_reply, start_reply,
+)
 
 
 async def test_chat_id_shows_group_and_topic():
@@ -34,6 +38,79 @@ def test_operator_handlers_only_in_groups():
     assert GROUP_CHAT.resolve(private) is False
 
 
+async def test_my_tickets_opens_own_history_through_dispatcher(monkeypatch):
+    # Из личного списка можно открыть историю с действиями по текущему статусу
+    pool = object()
+    tickets = AsyncMock(side_effect=[[(15, "operator_processing"), (8, "waiting_client")], []])
+    monkeypatch.setattr(db, "operator_tickets", tickets)
+    ticket = {"category": None, "priority": None, "sentiment": None, "wants_human": None}
+    history = [{"author": "client", "text": "Где заказ?"}]
+    details = AsyncMock(side_effect=[
+        (dict(ticket, id=15, status="operator_processing"), history),
+        (dict(ticket, id=8, status="waiting_client"), history),
+        None,
+    ])
+    monkeypatch.setattr(db, "ticket_details", details)
+    bot = AsyncMock(id=44)
+    dispatcher = Dispatcher(settings=SimpleNamespace(operator_ids=[123]), pool=pool)
+    dispatcher.include_router(private_router)
+    chat = {"id": 123, "type": "private"}
+    user = {"id": 123, "is_bot": False, "first_name": "Иван"}
+    command = {"message_id": 1, "date": 1, "chat": chat, "from": user, "text": "/my_tickets"}
+
+    try:
+        await dispatcher.feed_update(bot, Update.model_validate({"update_id": 1, "message": command}))
+        menu = bot.await_args.args[0]
+        assert menu.text == texts.MY_TICKETS
+        assert [(row[0].text, row[0].callback_data) for row in menu.reply_markup.inline_keyboard] == [
+            ("#15 – В работе у оператора", "my_ticket:15"),
+            ("#8 – Ожидаем ответа клиента", "my_ticket:8"),
+        ]
+        for update_id, ticket_id, actions in (
+            (2, 15, ["reply:15", "close:15"]),
+            (3, 8, ["close:8"]),
+            (4, 15, []),
+        ):
+            await dispatcher.feed_update(bot, Update.model_validate({
+                "update_id": update_id,
+                "callback_query": {
+                    "id": f"ticket-{update_id}",
+                    "from": user,
+                    "chat_instance": "private",
+                    "data": f"my_ticket:{ticket_id}",
+                    "message": {"message_id": 20, "date": 1, "chat": chat, "text": texts.MY_TICKETS},
+                },
+            }))
+            sent = bot.await_args.args[0]
+            details.assert_awaited_with(pool, ticket_id, operator_id=123)
+            if actions:
+                assert sent.chat_id == 123 and "Клиент: Где заказ?" in sent.text
+                assert [button.callback_data for button in sent.reply_markup.inline_keyboard[0]] == actions
+            else:
+                assert sent.show_alert is True and sent.text == texts.CANNOT_OPEN_OPERATOR_TICKET
+
+        await dispatcher.feed_update(bot, Update.model_validate({"update_id": 5, "message": command}))
+        assert bot.await_args.args[0].text == texts.NO_OPERATOR_TICKETS
+        tickets.assert_awaited_with(pool, 123)
+    finally:
+        private_router._parent_router = None
+
+
+async def test_my_ticket_button_rejects_another_chat(monkeypatch):
+    # Кнопка личного списка не открывает историю в чужом чате
+    lookup = AsyncMock()
+    monkeypatch.setattr(db, "ticket_details", lookup)
+    callback = AsyncMock(data="my_ticket:15")
+    callback.from_user.id = 123
+    callback.message = AsyncMock(spec=Message)
+    callback.message.chat = SimpleNamespace(type="private", id=456)
+
+    await open_my_ticket(callback, SimpleNamespace(operator_ids=[123]), pool=object())
+
+    lookup.assert_not_awaited()
+    callback.answer.assert_awaited_once_with(texts.NOT_OPERATOR, show_alert=True)
+
+
 def reply_context(user_id=123, prompt_id=42):
     message = AsyncMock()
     message.text = "Ваш заказ уже в пути."
@@ -42,7 +119,8 @@ def reply_context(user_id=123, prompt_id=42):
     state = AsyncMock()
     message.from_user.full_name = "Иван Петров"
     state.get_data.return_value = {
-        "ticket_id": 15, "reply_round": 1, "prompt_id": 42, "card": ReplyCard(15, -100222, 77, "Обращение #15"),
+        "ticket_id": 15, "reply_round": 1, "prompt_id": 42,
+        "card": ReplyCard(15, -100222, 77, "Обращение #15\nВопрос клиента\n\nВзял: Иван Петров"),
     }
     state.get_state.return_value = OperatorReply.waiting_for_text.state
     return message, state, SimpleNamespace(operator_ids=[123])
@@ -72,9 +150,10 @@ async def test_send_uses_chat_from_ticket(monkeypatch, saved, save_error):
     bot.send_message.assert_awaited_once_with(chat_id=111, text=message.text)
     confirm_reply.assert_awaited_once_with(pool, 15, 1, 123, message.text)
     state.clear.assert_awaited_once()
-    card_text = "Обращение #15\n\nОбработал: Иван Петров"
-    if not saved:
-        card_text += "\nОтвет отправлен, история не сохранена."
+    if saved:
+        card_text = "Обращение #15\nВопрос клиента\n\nВзял: Иван Петров"
+    else:
+        card_text = "Обращение #15\nВопрос клиента\n\nВзял: Иван Петров\n\nОтвет отправлен, история не сохранена."
     bot.edit_message_text.assert_awaited_once()
     edit = bot.edit_message_text.await_args.kwargs
     assert (edit["chat_id"], edit["message_id"], edit["text"]) == (-100222, 77, card_text)
@@ -187,16 +266,29 @@ async def test_old_button_is_rejected_by_router(data):
     callback.answer.assert_awaited_once_with(texts.CARD_OUTDATED, show_alert=True)
 
 
-@pytest.mark.parametrize(("card_chat_id", "chat_type"), [(-100222, "supergroup"), (123, "private")])
-async def test_reply_card_and_cancel_through_dispatcher(monkeypatch, card_chat_id, chat_type):
-    # Кнопка работает через ссылку из группы и открывает ответ сразу из лички
+@pytest.mark.parametrize(("card_chat_id", "chat_type", "edit_error"), [
+    (-100222, "supergroup", False),
+    (-100222, "supergroup", True),
+    (123, "private", False),
+])
+async def test_reply_card_and_cancel_through_dispatcher(monkeypatch, caplog, card_chat_id, chat_type, edit_error):
+    # Назначение видно на карточке группы, а ошибка обновления не мешает ввести ответ
     bot = AsyncMock()
     bot.id = 44
     bot.return_value = SimpleNamespace(message_id=42)
     bot.me.return_value.username = "support_bot"
+    if edit_error:
+        bot.edit_message_text.side_effect = TelegramNetworkError(EditMessageText(text="test"), "offline")
     pool = object()
-    claim = AsyncMock(return_value=db.OperatorTicket(111, 1, "operator_processing", 123))
+    assigned = db.OperatorTicket(111, 1, "operator_processing", 123)
+    claim = AsyncMock(return_value=assigned)
+    lookup = AsyncMock(return_value=assigned)
+    release = AsyncMock(return_value=True)
+    group_card = AsyncMock(return_value=76)
     monkeypatch.setattr(db, "claim_operator_ticket", claim)
+    monkeypatch.setattr(db, "operator_ticket", lookup)
+    monkeypatch.setattr(db, "release_operator_ticket", release)
+    monkeypatch.setattr(db, "group_card_message_id", group_card)
     dispatcher = Dispatcher(settings=SimpleNamespace(operator_ids=[123], operator_chat_id=-100222), pool=pool)
     dispatcher.include_router(reply_router)
 
@@ -229,17 +321,32 @@ async def test_reply_card_and_cancel_through_dispatcher(monkeypatch, card_chat_i
                 },
             },
         }))
+        card_text = "Обращение #15\nВопрос клиента"
         if chat_type == "supergroup":
             assert bot.await_args.args[0].url == "https://t.me/support_bot?start=reply_15"
+            bot.edit_message_text.assert_not_awaited()
             await send_command(1, 123, "/start reply_15")
+            assigned_text = "Обращение #15\nВопрос клиента\n\nВзял: Test"
+            edit = bot.edit_message_text.await_args.kwargs
+            assert (edit["chat_id"], edit["message_id"], edit["text"]) == (-100222, 77, assigned_text)
+            assert edit["reply_markup"].inline_keyboard[0][0].callback_data == "reply:15"
+            if not edit_error:
+                card_text = assigned_text
+        else:
+            bot.edit_message_text.assert_not_awaited()
 
         # Подсказка запоминает номер тикета и исходную карточку
         assert bot.await_args.args[0].text.startswith(f"{texts.REPLY_PROMPT_PREFIX}15")
-        claim.assert_awaited_once_with(pool, 15, 123)
+        if chat_type == "supergroup":
+            claim.assert_awaited_once_with(pool, 15, 123)
+            lookup.assert_not_awaited()
+        else:
+            claim.assert_not_awaited()
+            lookup.assert_awaited_once_with(pool, 15)
         state = dispatcher.fsm.get_context(bot=bot, chat_id=123, user_id=123)
         assert await state.get_data() == {
             "ticket_id": 15, "reply_round": 1, "prompt_id": 42,
-            "card": ReplyCard(15, card_chat_id, 77, "Обращение #15\nВопрос клиента"),
+            "card": ReplyCard(15, card_chat_id, 77, card_text),
         }
 
         # Пользователь вне списка операторов не может открыть ответ по ссылке
@@ -251,13 +358,61 @@ async def test_reply_card_and_cancel_through_dispatcher(monkeypatch, card_chat_i
         assert bot.await_args.args[0].text == texts.REPLY_ALREADY_OPEN
         assert (await state.get_data())["ticket_id"] == 15
 
-        # /cancel прекращает ввод и очищает данные текущего ответа
-        await send_command(4, 123, "/cancel")
+        # /cancel освобождает текущий раунд и убирает кнопки со старых карточек
+        bot.edit_message_text.reset_mock()
+        with caplog.at_level("INFO", logger="support_bot.handlers.reply"):
+            await send_command(4, 123, "/cancel")
         assert bot.await_args.args[0].text == texts.REPLY_CANCELLED
+        assert "Оператор 123 вернул тикет 15 в очередь, раунд 1" in caplog.messages
+        release.assert_awaited_once_with(pool, 15, 123, 1)
+        archived = [call.kwargs for call in bot.edit_message_text.await_args_list]
+        assert archived[0]["chat_id"] == card_chat_id
+        assert archived[0]["text"] == f"Обращение #15\nВопрос клиента\n\n{texts.TICKET_RETURNED_TO_QUEUE}"
+        assert all(edit["reply_markup"] is None for edit in archived)
+        if chat_type == "private":
+            group_card.assert_awaited_once_with(pool, 15, -100222, 1)
+            assert (archived[1]["chat_id"], archived[1]["message_id"]) == (-100222, 76)
         assert await state.get_state() is None
         assert await state.get_data() == {}
     finally:
         reply_router._parent_router = None
+
+
+@pytest.mark.parametrize(("error", "notice", "clear"), [
+    (None, texts.RELEASE_TICKET_UNAVAILABLE, True),
+    (psycopg.OperationalError("offline"), texts.TICKET_UNAVAILABLE, False),
+])
+async def test_cancel_does_not_change_card_without_database_confirmation(monkeypatch, error, notice, clear):
+    # При отказе карточка сохраняется, а при сбое базы оператор может повторить отмену
+    release = AsyncMock(return_value=False, side_effect=error)
+    monkeypatch.setattr(db, "release_operator_ticket", release)
+    message, state, settings = reply_context()
+    bot = AsyncMock()
+    pool = object()
+
+    await cancel_reply(message, state, settings, bot, pool)
+
+    release.assert_awaited_once_with(pool, 15, 123, 1)
+    bot.edit_message_text.assert_not_awaited()
+    assert state.clear.await_count == int(clear)
+    message.answer.assert_awaited_once_with(notice)
+
+
+async def test_old_private_card_cannot_take_released_ticket(monkeypatch):
+    # Взять свободный тикет можно с карточки группы, прежняя личная карточка его не назначает
+    claim = AsyncMock()
+    monkeypatch.setattr(db, "claim_operator_ticket", claim)
+    lookup = AsyncMock(return_value=db.OperatorTicket(111, 2, "waiting_operator", None))
+    monkeypatch.setattr(db, "operator_ticket", lookup)
+    message, state, _ = reply_context()
+    pool = object()
+
+    await begin_reply(message, ReplyCard(15, 123, 77, "Обращение #15"), 123, state, AsyncMock(), pool)
+
+    lookup.assert_awaited_once_with(pool, 15)
+    claim.assert_not_awaited()
+    state.set_state.assert_not_awaited()
+    message.answer.assert_awaited_once_with(texts.REPLY_TICKET_INACTIVE)
 
 
 async def test_start_reply_refuses_ticket_already_taken(monkeypatch):
@@ -452,17 +607,18 @@ async def test_ticket_command_shows_close_button_to_owner(monkeypatch, owner_id,
 def close_callback():
     callback = AsyncMock(data="close:15")
     callback.from_user.id = 123
+    callback.from_user.full_name = "Иван Петров"
     callback.message = AsyncMock(spec=Message)
     callback.message.chat = SimpleNamespace(id=-100222)
     callback.message.message_id = 77
-    callback.message.text = "Обращение #15\nОбработал: Иван Петров"
+    callback.message.text = "Обращение #15\nВопрос клиента\n\nВзял: Иван Петров"
     callback.message.entities = None
     return callback
 
 
 @pytest.mark.parametrize(("card_chat_id", "chat_type"), [(-100222, "supergroup"), (123, "private")])
 async def test_close_ticket_updates_card_and_notifies_client(monkeypatch, close_callback, card_chat_id, chat_type):
-    # Закрытие обновляет карточку в группе или личке и сообщает об этом клиенту
+    # Только после закрытия строка на карточке меняется на «Взял и обработал»
     close_callback.message.chat = SimpleNamespace(id=card_chat_id, type=chat_type)
     close = AsyncMock(return_value=111)
     monkeypatch.setattr(db, "close_operator_ticket", close)
@@ -476,7 +632,8 @@ async def test_close_ticket_updates_card_and_notifies_client(monkeypatch, close_
     close_callback.answer.assert_awaited_once_with(texts.TICKET_CLOSED)
     bot.edit_message_text.assert_awaited_once_with(
         chat_id=card_chat_id, message_id=77,
-        text=f"{close_callback.message.text}\n\n{texts.TICKET_CLOSED}", entities=None, parse_mode=None,
+        text=f"Обращение #15\nВопрос клиента\n\n{texts.TICKET_CLOSED}\nВзял и обработал: Иван Петров",
+        entities=None, parse_mode=None,
     )
     bot.send_message.assert_awaited_once_with(chat_id=111, text=texts.closed_notice(15))
 
