@@ -117,8 +117,11 @@ async def begin_reply(
         return
     ticket_id = card.ticket_id
     try:
-        # Закрепляем тикет, когда оператор открывает ввод в личке
-        ticket = await db.claim_operator_ticket(pool, ticket_id, operator_id)
+        if card.chat_id == operator_id:
+            # Старая личная карточка не должна заново назначать свободный тикет
+            ticket = await db.operator_ticket(pool, ticket_id)
+        else:
+            ticket = await db.claim_operator_ticket(pool, ticket_id, operator_id)
     except psycopg.Error:
         logger.exception("Не удалось взять обращение %s", ticket_id)
         await message.answer(texts.TICKET_UNAVAILABLE)
@@ -162,18 +165,63 @@ async def begin_reply(
 
 
 @router.message(Command("cancel"))
-async def cancel_reply(message: Message, state: FSMContext, settings: BotSettings) -> None:
+async def cancel_reply(
+    message: Message, state: FSMContext, settings: BotSettings, bot: Bot,
+    pool: AsyncConnectionPool | None = None,
+) -> None:
     if not is_operator(message, settings):
         await message.answer(texts.NOT_OPERATOR)
         return
-    pending_cards.pop((state.key.bot_id, message.from_user.id), None)
+    operator_id = message.from_user.id
+    pending_cards.pop((state.key.bot_id, operator_id), None)
     if await state.get_state() != OperatorReply.waiting_for_text.state:
         await message.answer(texts.REPLY_NOT_OPEN)
         return
+    if pool is None:
+        await message.answer(texts.TICKET_UNAVAILABLE)
+        return
     selection = await state.get_data()
+    ticket_id, reply_round = selection["ticket_id"], selection["reply_round"]
+    try:
+        released = await db.release_operator_ticket(pool, ticket_id, operator_id, reply_round)
+    except psycopg.Error:
+        logger.exception("Не удалось вернуть обращение %s в очередь", ticket_id)
+        await message.answer(texts.TICKET_UNAVAILABLE)
+        return
     await state.clear()
-    logger.info("Оператор %s отменил ввод ответа на тикет %s", message.from_user.id, selection.get("ticket_id"))
+    if not released:
+        await message.answer(texts.RELEASE_TICKET_UNAVAILABLE)
+        return
+    logger.info("Оператор %s вернул тикет %s в очередь, раунд %s", operator_id, ticket_id, reply_round)
+    await mark_released_cards(bot, pool, selection["card"], settings.operator_chat_id, reply_round)
     await message.answer(texts.REPLY_CANCELLED)
+
+
+async def mark_released_cards(
+    bot: Bot, pool: AsyncConnectionPool, card: ReplyCard, group_id: int | None, reply_round: int,
+) -> None:
+    """Помечает старые карточки после того, как база поставила новую в очередь."""
+    cards = [card]
+    if group_id is not None and card.chat_id != group_id:
+        try:
+            message_id = await db.group_card_message_id(pool, card.ticket_id, group_id, reply_round)
+        except psycopg.Error:
+            logger.exception("Не удалось найти карточку в группе по обращению %s", card.ticket_id)
+        else:
+            if message_id is not None:
+                # Из личного чата доступен ID карточки в группе, ее старого текста нет
+                cards.append(ReplyCard(card.ticket_id, group_id, message_id, f"Обращение #{card.ticket_id}"))
+
+    for previous in cards:
+        try:
+            text = texts.card_without_operator_status(previous.text)
+            await bot.edit_message_text(
+                chat_id=previous.chat_id, message_id=previous.message_id,
+                text=f"{text}\n\n{texts.TICKET_RETURNED_TO_QUEUE}",
+                entities=previous.entities, reply_markup=None, parse_mode=None,
+            )
+        except TelegramAPIError:
+            logger.exception("Не удалось пометить карточку обращением в очереди %s", card.ticket_id)
 
 
 def is_reply_to_prompt(message: Message, bot: Bot) -> bool:

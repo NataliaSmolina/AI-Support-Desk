@@ -93,6 +93,32 @@ async def claim_operator_ticket(
     return ticket
 
 
+async def release_operator_ticket(pool: AsyncConnectionPool, ticket_id: int, operator_id: int, reply_round: int) -> bool:
+    """Возвращает назначенный тикет в очередь операторов."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT public.release_operator_ticket(%s, %s, %s)", (ticket_id, operator_id, reply_round),
+        )
+        (released,) = await cur.fetchone()
+        return released
+
+
+async def group_card_message_id(
+    pool: AsyncConnectionPool, ticket_id: int, group_id: int, reply_round: int,
+) -> int | None:
+    """Возвращает ID карточки в группе до освобождения тикета."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT telegram_message_id FROM public.bot_outbox "
+            "WHERE ticket_id = %s AND telegram_chat_id = %s AND reply_round <= %s "
+            "AND action = 'notify_operator' AND status = 'sent' AND telegram_message_id IS NOT NULL "
+            "ORDER BY reply_round DESC, id DESC LIMIT 1",
+            (ticket_id, group_id, reply_round),
+        )
+        row = await cur.fetchone()
+        return row[0] if row is not None else None
+
+
 async def ticket_details(
     pool: AsyncConnectionPool, ticket_id: int, *, operator_id: int | None = None,
 ) -> tuple[dict, list[dict]] | None:

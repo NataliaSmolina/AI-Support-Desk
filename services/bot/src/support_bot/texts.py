@@ -31,6 +31,7 @@ ATTACHMENT_IGNORED = "⚠️ Вложение (фото или файл) не о
 # --- Группа операторов ---
 
 BUTTON_REPLY = "Ответить"
+BUTTON_TAKE_TICKET = "Взять тикет"
 BUTTON_CLOSE = "Закрыть тикет"
 MY_TICKETS = "Ваши активные обращения"
 NO_OPERATOR_TICKETS = "У вас нет активных обращений."
@@ -60,10 +61,8 @@ def card(
     return f"Обращение #{ticket_id}\nПриоритет: {priority_name}\nПричина: {reason}\n\n{heading}:\n{question[:1800]}"
 
 
-def card_operator_status(card_text: str, operator_name: str, *, closed: bool = False) -> str:
-    """Обновляет строку оператора на карточке."""
-    name = " ".join(operator_name.split())
-    prefix = OPERATOR_REPLIED_PREFIX if closed else OPERATOR_ASSIGNED_PREFIX
+def card_without_operator_status(card_text: str) -> str:
+    """Убирает строку о назначении с карточки."""
     status_prefixes = (OPERATOR_ASSIGNED_PREFIX, OPERATOR_REPLIED_PREFIX, "Обработал: ")
     title, _, body = card_text.partition("\n")
     if body.startswith(status_prefixes):
@@ -73,10 +72,17 @@ def card_operator_status(card_text: str, operator_name: str, *, closed: bool = F
     content, separator, last_block = card_text.rpartition("\n\n")
     if separator and "\n" not in last_block and last_block.startswith(status_prefixes):
         card_text = content
+    return card_text.rstrip()
+
+
+def card_operator_status(card_text: str, operator_name: str, *, closed: bool = False) -> str:
+    """Обновляет строку оператора на карточке."""
+    name = " ".join(operator_name.split())
+    prefix = OPERATOR_REPLIED_PREFIX if closed else OPERATOR_ASSIGNED_PREFIX
     status = f"{prefix}{name}"
     if closed:
         status = f"{TICKET_CLOSED}\n{status}"
-    return f"{card_text.rstrip()}\n\n{status}"
+    return f"{card_without_operator_status(card_text)}\n\n{status}"
 
 
 # Всплывающие окна у оператора после нажатия кнопки
@@ -96,7 +102,9 @@ REPLY_ALREADY_OPEN = "Сначала отправьте текущий отве�
 REPLY_TICKET_TAKEN = "Обращение уже взял другой оператор."
 REPLY_TICKET_INACTIVE = "Обращение больше не ожидает вашего ответа."
 REPLY_NOT_OPEN = "Нет активного ответа. Откройте обращение из карточки."
-REPLY_CANCELLED = "Ввод ответа отменен. Обращение остается за вами."
+REPLY_CANCELLED = "Ввод ответа отменен. Обращение возвращено в очередь операторов."
+TICKET_RETURNED_TO_QUEUE = "Обращение возвращено в очередь операторов."
+RELEASE_TICKET_UNAVAILABLE = "Не удалось вернуть обращение в очередь. Оно уже изменилось."
 REPLY_USE_PROMPT = "Ответьте на подсказку бота или отправьте /cancel."
 REPLY_TEXT_REQUIRED = "Отправьте текст в ответ на подсказку бота."
 

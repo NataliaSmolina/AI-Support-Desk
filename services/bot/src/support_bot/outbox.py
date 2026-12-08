@@ -172,7 +172,7 @@ async def process_next(bot: Bot, pool: AsyncConnectionPool, settings: BotSetting
                     task.question, task.ticket_id, reason=task.decision_reason, priority=task.priority,
                     followup=task.action == 'notify_operator_followup',
                 ),
-                reply_markup=reply_keyboard(task.ticket_id),
+                reply_markup=reply_keyboard(task.ticket_id, take=task.operator_id is None),
             )
     except TelegramRetryAfter as exc:
         await _finish(pool, task, 'pending', error=type(exc).__name__, retry_after=exc.retry_after)

@@ -10,10 +10,11 @@ CLOSE_CALLBACK_PREFIX = "close:"
 MY_TICKET_CALLBACK_PREFIX = "my_ticket:"
 
 
-def reply_keyboard(ticket_id: int) -> InlineKeyboardMarkup:
+def reply_keyboard(ticket_id: int, *, take: bool = False) -> InlineKeyboardMarkup:
     """Передает боту номер обращения и сообщение с карточкой."""
     button = InlineKeyboardButton(
-        text=texts.BUTTON_REPLY, callback_data=f"{REPLY_CALLBACK_PREFIX}{ticket_id}",
+        text=texts.BUTTON_TAKE_TICKET if take else texts.BUTTON_REPLY,
+        callback_data=f"{REPLY_CALLBACK_PREFIX}{ticket_id}",
     )
     return InlineKeyboardMarkup(inline_keyboard=[[button]])
 

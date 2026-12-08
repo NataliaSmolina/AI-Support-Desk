@@ -13,7 +13,9 @@ from support_bot import db, texts
 from support_bot.handlers.operator import (
     GROUP_CHAT, chat_id, close_ticket, open_my_ticket, private_router, router, ticket_command,
 )
-from support_bot.handlers.reply import OperatorReply, ReplyCard, pending_cards, router as reply_router, send_reply, start_reply
+from support_bot.handlers.reply import (
+    OperatorReply, ReplyCard, begin_reply, cancel_reply, pending_cards, router as reply_router, send_reply, start_reply,
+)
 
 
 async def test_chat_id_shows_group_and_topic():
@@ -278,8 +280,15 @@ async def test_reply_card_and_cancel_through_dispatcher(monkeypatch, caplog, car
     if edit_error:
         bot.edit_message_text.side_effect = TelegramNetworkError(EditMessageText(text="test"), "offline")
     pool = object()
-    claim = AsyncMock(return_value=db.OperatorTicket(111, 1, "operator_processing", 123))
+    assigned = db.OperatorTicket(111, 1, "operator_processing", 123)
+    claim = AsyncMock(return_value=assigned)
+    lookup = AsyncMock(return_value=assigned)
+    release = AsyncMock(return_value=True)
+    group_card = AsyncMock(return_value=76)
     monkeypatch.setattr(db, "claim_operator_ticket", claim)
+    monkeypatch.setattr(db, "operator_ticket", lookup)
+    monkeypatch.setattr(db, "release_operator_ticket", release)
+    monkeypatch.setattr(db, "group_card_message_id", group_card)
     dispatcher = Dispatcher(settings=SimpleNamespace(operator_ids=[123], operator_chat_id=-100222), pool=pool)
     dispatcher.include_router(reply_router)
 
@@ -328,7 +337,12 @@ async def test_reply_card_and_cancel_through_dispatcher(monkeypatch, caplog, car
 
         # Подсказка запоминает номер тикета и исходную карточку
         assert bot.await_args.args[0].text.startswith(f"{texts.REPLY_PROMPT_PREFIX}15")
-        claim.assert_awaited_once_with(pool, 15, 123)
+        if chat_type == "supergroup":
+            claim.assert_awaited_once_with(pool, 15, 123)
+            lookup.assert_not_awaited()
+        else:
+            claim.assert_not_awaited()
+            lookup.assert_awaited_once_with(pool, 15)
         state = dispatcher.fsm.get_context(bot=bot, chat_id=123, user_id=123)
         assert await state.get_data() == {
             "ticket_id": 15, "reply_round": 1, "prompt_id": 42,
@@ -344,15 +358,61 @@ async def test_reply_card_and_cancel_through_dispatcher(monkeypatch, caplog, car
         assert bot.await_args.args[0].text == texts.REPLY_ALREADY_OPEN
         assert (await state.get_data())["ticket_id"] == 15
 
-        # /cancel прекращает ввод и очищает данные текущего ответа
+        # /cancel освобождает текущий раунд и убирает кнопки со старых карточек
+        bot.edit_message_text.reset_mock()
         with caplog.at_level("INFO", logger="support_bot.handlers.reply"):
             await send_command(4, 123, "/cancel")
         assert bot.await_args.args[0].text == texts.REPLY_CANCELLED
-        assert "Оператор 123 отменил ввод ответа на тикет 15" in caplog.messages
+        assert "Оператор 123 вернул тикет 15 в очередь, раунд 1" in caplog.messages
+        release.assert_awaited_once_with(pool, 15, 123, 1)
+        archived = [call.kwargs for call in bot.edit_message_text.await_args_list]
+        assert archived[0]["chat_id"] == card_chat_id
+        assert archived[0]["text"] == f"Обращение #15\nВопрос клиента\n\n{texts.TICKET_RETURNED_TO_QUEUE}"
+        assert all(edit["reply_markup"] is None for edit in archived)
+        if chat_type == "private":
+            group_card.assert_awaited_once_with(pool, 15, -100222, 1)
+            assert (archived[1]["chat_id"], archived[1]["message_id"]) == (-100222, 76)
         assert await state.get_state() is None
         assert await state.get_data() == {}
     finally:
         reply_router._parent_router = None
+
+
+@pytest.mark.parametrize(("error", "notice", "clear"), [
+    (None, texts.RELEASE_TICKET_UNAVAILABLE, True),
+    (psycopg.OperationalError("offline"), texts.TICKET_UNAVAILABLE, False),
+])
+async def test_cancel_does_not_change_card_without_database_confirmation(monkeypatch, error, notice, clear):
+    # При отказе карточка сохраняется, а при сбое базы оператор может повторить отмену
+    release = AsyncMock(return_value=False, side_effect=error)
+    monkeypatch.setattr(db, "release_operator_ticket", release)
+    message, state, settings = reply_context()
+    bot = AsyncMock()
+    pool = object()
+
+    await cancel_reply(message, state, settings, bot, pool)
+
+    release.assert_awaited_once_with(pool, 15, 123, 1)
+    bot.edit_message_text.assert_not_awaited()
+    assert state.clear.await_count == int(clear)
+    message.answer.assert_awaited_once_with(notice)
+
+
+async def test_old_private_card_cannot_take_released_ticket(monkeypatch):
+    # Взять свободный тикет можно с карточки группы, прежняя личная карточка его не назначает
+    claim = AsyncMock()
+    monkeypatch.setattr(db, "claim_operator_ticket", claim)
+    lookup = AsyncMock(return_value=db.OperatorTicket(111, 2, "waiting_operator", None))
+    monkeypatch.setattr(db, "operator_ticket", lookup)
+    message, state, _ = reply_context()
+    pool = object()
+
+    await begin_reply(message, ReplyCard(15, 123, 77, "Обращение #15"), 123, state, AsyncMock(), pool)
+
+    lookup.assert_awaited_once_with(pool, 15)
+    claim.assert_not_awaited()
+    state.set_state.assert_not_awaited()
+    message.answer.assert_awaited_once_with(texts.REPLY_TICKET_INACTIVE)
 
 
 async def test_start_reply_refuses_ticket_already_taken(monkeypatch):
